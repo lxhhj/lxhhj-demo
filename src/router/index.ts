@@ -211,6 +211,24 @@ export const constantRoutes = [
                         name: 'cesium@-Water-heightMap',
                         meta: {title: '高度图', icon: '', affix: true},
                     },
+                    {
+                        path: 'tsFeature',
+                        component: () => import('@/views/cesiumLast/component/water/tsFeature/index.vue'),
+                        name: 'cesium@-Water-tsFeature',
+                        meta: {title: 'tsFeature', icon: '', affix: true},
+                    },
+                    {
+                        path: 'tsKriging',
+                        component: () => import('@/views/cesiumLast/component/water/tsKriging/index.vue'),
+                        name: 'cesium@-Water-tsKriging',
+                        meta: {title: 'tsKriging', icon: '', affix: true},
+                    },
+                    {
+                        path: 'hsfx',
+                        component: () => import('@/views/cesiumLast/component/water/hsfx/index.vue'),
+                        name: 'cesium@-Water-hsfx',
+                        meta: {title: 'hsfx', icon: '', affix: true},
+                    },
                 ]
             },
             {

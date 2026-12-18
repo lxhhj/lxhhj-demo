@@ -44,12 +44,13 @@ const mouseleaveFn = () => {
 }
 
 onMounted(async () => {
+  // config.fontsUrl =  import.meta.env.VITE_ARCGIS_API  + "/staticFont"
   // config.assetsPath = import.meta.env.VITE_ARCGIS_API + "/arcgis-core/assets";
   // tsKriging
-  config.workers.loaderUrl = import.meta.env.VITE_ARCGIS_API + "/worker/system.min.js";
-  config.workers.workerPath = import.meta.env.VITE_ARCGIS_API + "/worker/RemoteClient.js";
+  // config.workers.loaderUrl = import.meta.env.VITE_ARCGIS_API + "/worker/system.min.js";
+  // config.workers.workerPath = import.meta.env.VITE_ARCGIS_API + "/worker/RemoteClient.js";
   // hsfx
-  // config.workers.workerPath = import.meta.env.VITE_ARCGIS_API + "/arcgis-worker/RemoteClient.js";
+  config.workers.workerPath = import.meta.env.VITE_ARCGIS_API + "/arcgis-worker/RemoteClient.js";
   const rawViewer = await initMap("arcgisContainer")
   mapStore.setArcgisViewer(rawViewer);
   mapStore.setIsActiveMap(true)
