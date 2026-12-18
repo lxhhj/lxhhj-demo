@@ -10,7 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@arcgis/core": "4.33.14",
+    "@arcgis/core": "4.29.4",
     "@turf/turf": "^6.5.0",
     "@tweenjs/tween.js": "^25.0.0",
     "@types/geojson": "^7946.0.16",
