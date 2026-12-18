@@ -4,7 +4,17 @@
 //  - 粒子位置用 bbox 归一化 UV; 速度 m/s → 屏幕位移与 twoWater 粒子同语义
 //  - 粒子画布(拖尾+速度着色)上传为 Cesium Texture, 供 MeshLayer 片元着色器贴到水面几何
 import * as Cesium from "cesium";
-import type {FrameStore, MeshMeta} from "./mesh-data";
+import type {MeshMeta} from "./mesh-data";
+
+// 粒子引擎只依赖采样网格、纹理布局和相邻帧，不要求完整的 WaterMesh 数据包。
+type ParticleMeta = Pick<MeshMeta, 'triangleCount' | 'vertexTex' | 'triTex' | 'bbox'> & {
+    grid: {width: number; height: number};
+    ranges: {Z?: {min: number}};
+};
+interface ParticleFrames {
+    locateTime(t: number): {i: number; j: number; blend: number};
+    packed(i: number): Float32Array;
+}
 
 export interface MeshParticleParams {
     advect?: number;
@@ -20,8 +30,8 @@ export interface MeshParticleParams {
 
 export interface MeshParticleOptions extends MeshParticleParams {
     viewer: Cesium.Viewer;
-    meta: MeshMeta;
-    frames: FrameStore;
+    meta: ParticleMeta;
+    frames: ParticleFrames;
     lookup: Float32Array;
     seedUV: Float32Array;
     /** 种子顶点号列表(与 seedUV 顺序一致), 流向箭头锚点用 */
@@ -207,8 +217,8 @@ export class MeshParticleFlow {
     H: number;
     private gl: WebGL2RenderingContext;
     private viewer: Cesium.Viewer;
-    private meta: MeshMeta;
-    private frames: FrameStore;
+    private meta: ParticleMeta;
+    private frames: ParticleFrames;
     private seedUV: Float32Array;
     private seedIds: Uint32Array;
     private localSeeds = new Float32Array(0);
