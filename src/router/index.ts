@@ -188,6 +188,12 @@ export const constantRoutes = [
                         meta: {title: '二维水动力', icon: '', affix: true},
                     },
                     {
+                        path: 'WaterMesh',
+                        component: () => import('@/views/cesiumLast/component/water/WaterMesh/index.vue'),
+                        name: 'cesium@-Water-WaterMesh',
+                        meta: {title: '水动力网格(三角网)', icon: '', affix: true},
+                    },
+                    {
                         path: 'weatherSample',
                         component: () => import('@/views/cesiumLast/component/water/weatherSample/index.vue'),
                         name: 'cesium@-Water-WeatherSample',
