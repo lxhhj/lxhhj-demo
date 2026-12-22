@@ -12,7 +12,6 @@ import {onMounted, onUnmounted, reactive, toRefs} from "vue";
 import GUI from "lil-gui";
 import {usemapStore} from "@/store/modules/cesiumLastMap";
 import * as Cesium from "cesium";
-import proj4 from "proj4";
 import axios from "axios";
 import {Cartesian2, Color} from "cesium";
 import colorstopPng from "./colorstop.png"
@@ -29,52 +28,89 @@ const model = reactive({
 })
 const {selTimeRang, times} = toRefs(model)
 
+const loading = new AbortController()
+let meshWorker: Worker | undefined
+
+const stopWorker = () => {
+  meshWorker?.terminate()
+  meshWorker = undefined
+}
+
+const locate = () => {
+  if (loading.signal.aborted || viewer.isDestroyed()) return
+  viewer.camera.setView({
+    destination: Cesium.Cartesian3.fromDegrees(113.041846, 25.776040, 5211.91),
+    orientation: {
+      heading: Cesium.Math.toRadians(350),
+      pitch: Cesium.Math.toRadians(-57.4),
+      roll: Cesium.Math.toRadians(0),
+    },
+  })
+}
+
 onMounted(() => {
   initGui()
-  getlist()
-  viewer.scene.primitives.add(primitiveCollection);
+  viewer.scene.primitives.add(primitiveCollection)
+  mapStore.setCurLocate(locate)
+  getlist().catch(reportLoadError)
 })
 
 onUnmounted(() => {
+  loading.abort()
+  stopWorker()
+  if (mapStore.curLocate === locate) mapStore.setCurLocate(null)
+  reset()
   gui.destroy()
-  viewer.scene.primitives.remove(primitiveCollection);
+  if (!viewer.isDestroyed()) viewer.scene.primitives.remove(primitiveCollection)
+  if (!primitiveCollection.isDestroyed()) primitiveCollection.destroy()
 })
 
+const reportLoadError = (error: unknown) => {
+  stopWorker()
+  if (!loading.signal.aborted) console.error('三角网加载失败', error)
+}
+
 const getlist = async () => {
-  const {data} = await axios.get(import.meta.env.VITE_APP_MODELDATA + `/2dFluidModel/getTime.json`)
+  const base = import.meta.env.VITE_APP_MODELDATA + '/2dFluidModel/'
+  const {signal} = loading
+  const {data} = await axios.get(base + 'getTime.json', {signal})
+  if (signal.aborted) return
   model.times = data.map(Number)
   const start = model.times[0]
   const end = model.times[model.times.length - 1]
   model.selTimeRang = {start, end}
-  const {data: data1} = await axios.get(import.meta.env.VITE_APP_MODELDATA + `/2dFluidModel/2dFluidModel.json`)
-  const lonlats = new Float64Array(JSON.parse(data1.vertices).map((item) => proj4('EPSG:4547', 'EPSG:4326', item)).flat());
-  triangles = new Uint32Array(JSON.parse(data1.triangles).flat())
-  vertices = new Float32Array(lonlats.length);
-  for (let i = 0; i < lonlats.length; i += 3) {
-    const lon = lonlats[i];
-    const lat = lonlats[i + 1];
-    const world = Cesium.Cartesian3.fromDegrees(lon, lat);
-    vertices[i] = world.x;
-    vertices[i + 1] = world.y;
-    vertices[i + 2] = world.z;
-  }
 
-  gridPrimitiveControl.enable()
-  floodPrimitiveControl.enable()
+  meshWorker = new Worker(new URL('./mesh.worker.ts', import.meta.url), {type: 'module'})
+  meshWorker.onerror = reportLoadError
+  meshWorker.onmessageerror = reportLoadError
+  meshWorker.onmessage = ({data}) => {
+    if (signal.aborted) return
+    if (data.error) return reportLoadError(data.error)
+    stopWorker()
+    vertices = data.vertices
+    triangles = data.triangles
+    gridPrimitiveControl.enable()
+    floodPrimitiveControl.enable()
+  }
+  meshWorker.postMessage(new URL(base + '2dFluidModel.json', document.baseURI).href)
 }
 
 const timeChange = (timestamp) => {
   const index = model.times.findIndex(t => t === (timestamp))
   if (index < 0) return
-  if (floodPrimitive) floodPrimitive.setCurTime(timestamp);
+  selectedTime = timestamp
+  floodPrimitive?.setCurTime(timestamp)
 }
 
 // 地图逻辑
 const viewer = mapStore.getCesiumViewer()
-let gridPrimitive, floodPrimitive, handler, vertices, triangles, timeData = {}
+let gridPrimitive, floodPrimitive
+let selectedTime: number | undefined
+let vertices: Float64Array, triangles: Uint32Array
 const primitiveCollection = new Cesium.PrimitiveCollection()
 
 const addGridPrimitive = () => {
+  if (gridPrimitive || !vertices || loading.signal.aborted) return
   class GridPrimitive {
     private _command
     private _vertices
@@ -267,29 +303,22 @@ const addGridPrimitive = () => {
   primitiveCollection.add(gridPrimitive)
   showGridControl.show()
   showGridControl.setValue(true)
-  viewer.camera.setView({
-    destination: new Cesium.Cartesian3.fromDegrees(113.041846, 25.776040, 5211.91),
-    orientation: {
-      heading: Cesium.Math.toRadians(350),
-      pitch: Cesium.Math.toRadians(-57.4),
-      roll: Cesium.Math.toRadians(0),
-    },
-  })
+  locate()
 }
 
 const removeGridPrimitive = () => {
-  const primitive = primitiveCollection._primitives.find(primitive => primitive.name === "grid")
-  if (primitive) {
-    primitive.destroy()
-    showGridControl.hide()
-    showGridControl.setValue(false)
-  }
+  const primitive = gridPrimitive
+  gridPrimitive = null
+  if (primitive && !primitiveCollection.isDestroyed()) primitiveCollection.remove(primitive)
+  showGridControl.hide()
+  showGridControl.setValue(false)
 }
 
 const addFloodPrimitive = () => {
+  if (floodPrimitive || !vertices || loading.signal.aborted) return
   type Source = {
     times: number[];
-    dataGetter: (t: number) => Promise<Float32Array>;
+    dataGetter: (t: number, signal: AbortSignal) => Promise<Int32Array>;
   };
 
   class FloodPrimitive {
@@ -301,6 +330,7 @@ const addFloodPrimitive = () => {
     private _uniformStore
     private _sourceOpts: Source
     private _dataSource: ReturnType<typeof createDataSource>
+    private _emptyTextures = [] as Cesium.Texture[]
     private name
     private show
     private curTime: number
@@ -330,6 +360,7 @@ const addFloodPrimitive = () => {
      */
     _createCommand(context) {
       Cesium.Resource.createIfNeeded(colorstopPng).fetchImage().then(img => {
+        if (this._destroyed || loading.signal.aborted || viewer.isDestroyed()) return
         this._uniformStore.colorstopTexture = new Cesium.Texture({
           context,
           flipY: false,
@@ -341,6 +372,8 @@ const addFloodPrimitive = () => {
           pixelDatatype: Cesium.PixelDatatype.UNSIGNED_BYTE,
           pixelFormat: Cesium.PixelFormat.RGBA,
         });
+      }).catch(error => {
+        if (!this._destroyed) console.error('色带加载失败', error)
       })
 
       const verticesHigh = new Float32Array(this._vertices.length);
@@ -432,6 +465,7 @@ const addFloodPrimitive = () => {
         pixelDatatype: Cesium.PixelDatatype.UNSIGNED_BYTE,
         pixelFormat: Cesium.PixelFormat.RGBA,
       });
+      this._emptyTextures.push(emptyTex1, emptyTex2)
       const uniformMap = {
         u_lerp: () => this._uniformStore.lerp,
         u_tex1: () => this._uniformStore.tex1 || emptyTex1,
@@ -603,45 +637,41 @@ const addFloodPrimitive = () => {
     destroy() {
       if (this._destroyed) return
       this._destroyed = true;
+      this._dataSource?.destroy()
+      this._uniformStore.colorstopTexture?.destroy()
+      this._emptyTextures.forEach(texture => texture.destroy())
+      this._emptyTextures.length = 0
       if (Cesium.defined(this._command)) {
         this._command.shaderProgram = this._command.shaderProgram && this._command.shaderProgram.destroy();
         this._command.vertexArray = this._command.vertexArray && this._command.vertexArray.destroy();
         this._command = undefined;
-        this._uniformStore = this._uniformStore.colorstopTexture?.destroy()
       }
       return Cesium.destroyObject(this);
     }
   }
 
   floodPrimitive = new FloodPrimitive(vertices, triangles)
+  if (selectedTime !== undefined) floodPrimitive.setCurTime(selectedTime)
   primitiveCollection.add(floodPrimitive);
   floodPrimitive.changeSource({
     times: model.times.map(Number),
-    dataGetter: async (time) => {
-      const {data: res} = await axios.get(import.meta.env.VITE_APP_MODELDATA + `/2dFluidModel/timeData/filename-${time}.gzip`, {responseType: "blob"})
+    dataGetter: async (time, signal) => {
+      const {data: res} = await axios.get(import.meta.env.VITE_APP_MODELDATA + `/2dFluidModel/timeData/filename-${time}.gzip`, {responseType: "blob", signal})
       const temp = await res.arrayBuffer()
       return new Int32Array(temp)
     }
   })
   showFloodControl.show()
   showFloodControl.setValue(true)
-  viewer.camera.setView({
-    destination: new Cesium.Cartesian3.fromDegrees(113.041846, 25.776040, 5211.91),
-    orientation: {
-      heading: Cesium.Math.toRadians(350),
-      pitch: Cesium.Math.toRadians(-57.4),
-      roll: Cesium.Math.toRadians(0),
-    },
-  })
+  locate()
 }
 
 const removeFloodPrimitive = () => {
-  const primitive = primitiveCollection._primitives.find(primitive => primitive.name === "flood")
-  if (primitive) {
-    primitive.destroy()
-    showFloodControl.hide()
-    showFloodControl.setValue(false)
-  }
+  const primitive = floodPrimitive
+  floodPrimitive = null
+  if (primitive && !primitiveCollection.isDestroyed()) primitiveCollection.remove(primitive)
+  showFloodControl.hide()
+  showFloodControl.setValue(false)
 }
 
 enum EnumTaskStatus {
@@ -670,12 +700,21 @@ const createDataSource = (context, opts) => {
   let dataLength: number;
   let texSize: number[];
   let totalTexBufferLength: number;
-  const scheduler = asyncTaskScheduler<TaskRecord, Float32Array>({
+  let destroyed = false
+  const scheduler = asyncTaskScheduler<TaskRecord, Int32Array>({
     invoke(task) {
-      task.status = EnumTaskStatus.pending;
-      return dataGetter(task.key);
+      task.status = EnumTaskStatus.pending
+      const controller = new AbortController()
+      return {
+        promise: dataGetter(task.key, controller.signal),
+        cancel() {
+          task.status = EnumTaskStatus.none
+          controller.abort()
+        },
+      }
     },
     onSuccess(dataArr, task) {
+      if (destroyed || loading.signal.aborted || viewer.isDestroyed()) return
       if (!dataLength) {
         dataLength = dataArr.length;
         texSize = calcDataTexSize(dataLength / 4);
@@ -718,7 +757,6 @@ const createDataSource = (context, opts) => {
     onError(error, task) {
       task.status = EnumTaskStatus.error;
       console.error(`load tile [${moment(task.key).format('YYYY-MM-DD HH:mm')}] fail\n`, error);
-      throw error;
     },
     maxConcurrency: 2,
   });
@@ -727,7 +765,7 @@ const createDataSource = (context, opts) => {
   let afterIndex = NaN;
 
   const handleTimeChange = (t: number) => {
-    if (curTime === t) return;
+    if (destroyed || curTime === t) return;
     curTime = t;
     const res = getFramePrediction({times, curTime: t, preload: {frame: 10}});
     if (beforeIndex === res.beforeIndex && afterIndex === res.afterIndex) return;
@@ -789,6 +827,8 @@ const createDataSource = (context, opts) => {
       } : null;
     },
     destroy() {
+      if (destroyed) return
+      destroyed = true
       scheduler.clear('');
       cache.clear('');
       taskMap.clear();
@@ -840,7 +880,8 @@ const addCustomPrimitive = () => {
 }
 
 const reset = () => {
-  primitiveCollection.removeAll()
+  removeGridPrimitive()
+  removeFloodPrimitive()
 }
 
 // lil-gui逻辑
@@ -858,13 +899,17 @@ const formData = {
 const initGui = () => {
   gui = new GUI({title: "triangularMesh"});
   gridFolder = gui.addFolder('网格');
-  showGridControl = gridFolder.add(formData, "showGrid").name("show").onChange((bool) => gridPrimitive.show = bool)
+  showGridControl = gridFolder.add(formData, "showGrid").name("show").onChange((bool) => {
+    if (gridPrimitive) gridPrimitive.show = bool
+  })
   showGridControl.hide()
   gridPrimitiveControl = gridFolder.add(formData, "addGridPrimitive").name("生成网格")
   gridPrimitiveControl.disable()
   gui.add(formData, "removeGridPrimitive").name("销毁网格")
   floodFolder = gui.addFolder('洪水');
-  showFloodControl = floodFolder.add(formData, "showFlood").name("show").onChange((bool) => floodPrimitive.show = bool)
+  showFloodControl = floodFolder.add(formData, "showFlood").name("show").onChange((bool) => {
+    if (floodPrimitive) floodPrimitive.show = bool
+  })
   showFloodControl.hide()
   floodPrimitiveControl = floodFolder.add(formData, "addFloodPrimitive").name("生成洪水")
   floodPrimitiveControl.disable()

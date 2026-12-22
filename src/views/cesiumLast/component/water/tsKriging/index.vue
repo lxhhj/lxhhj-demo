@@ -35,7 +35,8 @@ import YbPanl from '../twoWater/ybPanl.vue'
 import {breaks, datasets, type DatasetKey, stops} from './data'
 import {TimeSeriesKrigingLayer} from './TimeSeriesKrigingLayer'
 
-const viewer: C.Viewer = usemapStore().getCesiumViewer()
+const mapStore = usemapStore()
+const viewer: C.Viewer = mapStore.getCesiumViewer()
 const clock = useprolusionStore()
 const {advanceMs, baseIntervalMs, timeOffset} = clock.ybTime
 const fontSize = document.documentElement.style.fontSize
@@ -191,10 +192,13 @@ onMounted(() => {
   viewer.scene.primitives.add(markers)
   viewer.scene.primitives.add(labels)
   initGui()
+  // 右下角"全图"跳转到当前数据源的站点范围
+  mapStore.setCurLocate(locate)
   loadSource()
 })
 
 onBeforeUnmount(() => {
+  mapStore.setCurLocate(null)
   clock.stopYbPlay()
   clock.setYbTime({advanceMs, baseIntervalMs, timeOffset})
   document.documentElement.style.fontSize = fontSize

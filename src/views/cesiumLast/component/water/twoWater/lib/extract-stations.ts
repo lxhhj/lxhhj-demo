@@ -54,16 +54,18 @@ export class ExtractStations {
         // 模型数据根 = GISDATA/jz/model/<工况名>/, 与 TimeSeriesLayer/ParticleFlowLayer 一致
         this.base = `${import.meta.env.VITE_APP_GISDATA}/jz/model/${opts.dataDir}/`;
         this.ds = new Cesium.CustomDataSource("extractStations");
-        this.viewer.dataSources.add(this.ds);
     }
 
-    static async create(opts: ExtractStationsOptions): Promise<ExtractStations> {
+    static async create(opts: ExtractStationsOptions, signal?: AbortSignal): Promise<ExtractStations> {
         const layer = new ExtractStations(opts);
         try {
-            const resp = await fetch(`${layer.base}extract.json`);
+            const resp = await fetch(`${layer.base}extract.json`, {signal});
             if (!resp.ok) throw new Error(`fetch extract.json -> ${resp.status}`);
             const json = await resp.json();
+            signal?.throwIfAborted();
             layer.addPoints(json.points || []);
+            await layer.viewer.dataSources.add(layer.ds);
+            signal?.throwIfAborted();
         } catch (e) {
             layer.destroy(); // 加载失败: 先摘除已挂到 viewer 的 datasource 再抛出
             throw e;
@@ -163,6 +165,6 @@ export class ExtractStations {
         if (this.destroyed) return;
         this.destroyed = true;
         this.valueLabels = [];
-        this.viewer.dataSources.remove(this.ds); // remove 同时销毁 datasource 与其中实体
+        if (!this.viewer.isDestroyed()) this.viewer.dataSources.remove(this.ds, true); // remove 同时销毁 datasource 与其中实体
     }
 }

@@ -9,6 +9,8 @@ interface cesiumLastMap {
     isDualScreen: Boolean
     isActiveMap: boolean
     curSelectTool: '' | '图层' | '图例' | '环境' | '漫游' | '模拟' | '全图' | '数值' | '仿真'
+    // 当前页面注册的视角定位，右下角"全图"优先跳转到它；返回 false 表示页面暂无视角
+    curLocate: (() => void | false) | null
     allPointPosList: Object
 }
 
@@ -21,6 +23,7 @@ export const usemapStore = defineStore({
         isDualScreen: false,// 是否双屏模式
         isActiveMap: false,// 地图是否初始化完成
         curSelectTool: "", // 当前选择地图工具
+        curLocate: null, // 当前页面的视角定位方法
         allPointPosList: allPointPosList, // 所有点高程信息
     }),
     actions: {
@@ -47,6 +50,9 @@ export const usemapStore = defineStore({
         },
         setCurSelectTool(tool) {
             this.curSelectTool = tool
+        },
+        setCurLocate(locate: (() => void | false) | null) {
+            this.curLocate = locate
         },
     }
 })

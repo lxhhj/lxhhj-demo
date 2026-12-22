@@ -67,19 +67,24 @@ export class ParticleSim {
     });
     if (!gl) throw new Error("WebGL2 unavailable");
     this.gl = gl;
-    if (!gl.getExtension("EXT_color_buffer_float")) throw new Error("缺少 EXT_color_buffer_float, 无法渲染到浮点纹理");
-    this.canFilterFloat = !!gl.getExtension("OES_texture_float_linear");
-    if (!this.canFilterFloat) this.notes.push("无 OES_texture_float_linear, 场采样降级为 NEAREST(可能轻微锯齿)");
-    const d = Math.round(Math.sqrt(particleCount));
-    this.posDim = d;
-    this.count = d * d;
-    this.seedDim = Math.max(1, d);
-    this.init();
-    this.setField(W, H, 0, 0, 1, 1);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.posFBO);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.posA, 0);
-    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error("浮点帧缓冲不完整");
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    try {
+      if (!gl.getExtension("EXT_color_buffer_float")) throw new Error("缺少 EXT_color_buffer_float, 无法渲染到浮点纹理");
+      this.canFilterFloat = !!gl.getExtension("OES_texture_float_linear");
+      if (!this.canFilterFloat) this.notes.push("无 OES_texture_float_linear, 场采样降级为 NEAREST(可能轻微锯齿)");
+      const d = Math.round(Math.sqrt(particleCount));
+      this.posDim = d;
+      this.count = d * d;
+      this.seedDim = Math.max(1, d);
+      this.init();
+      this.setField(W, H, 0, 0, 1, 1);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.posFBO);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.posA, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error("浮点帧缓冲不完整");
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    } catch (error) {
+      this.destroy();
+      throw error;
+    }
   }
   private compile(type: number, src: string): WebGLShader {
     const gl = this.gl;
@@ -132,6 +137,7 @@ export class ParticleSim {
     this.progAdvect = this.program(
       `in vec2 a_uv; out vec2 v_uv; void main(){ v_uv=a_uv; gl_Position=vec4(a_uv*2.0-1.0,0.0,1.0); }`,
       `in vec2 v_uv; out vec4 outColor;
+       uniform bool u_reset;
        uniform sampler2D u_pos, u_seed, u_u0,u_u1,u_v0,u_v1, u_triA, u_triB, u_triArea;
        uniform float u_blend,u_advPerFrame,u_life,u_dropRate,u_jitterPx,u_dt,u_t,u_useFence,u_triTotal;
        uniform int u_triCount;
@@ -168,7 +174,7 @@ export class ParticleSim {
          // droprate: 流速低于 per-particle 阈值(0.5~1.5×u_dropRate)即回收重生 → 慢速/边缘粒子不卡住.
          // 阈值随粒子随机数 w 抖动, 避免整齐的"减速墙"; w 在重生时用 texel 哈希重roll(稳定 per-particle).
          float thr = u_dropRate * (0.5 + cur.w);
-         if(pos.x<0.0||pos.x>1.0||pos.y<0.0||pos.y>1.0 || speed < thr || age > u_life){
+         if(u_reset || pos.x<0.0||pos.x>1.0||pos.y<0.0||pos.y>1.0 || speed < thr || age > u_life){
            // 有 union fence(子集非空)→ GPU 采样三角形重生; 否则回退 u_seed 播种
            if(u_useFence > 0.5 && u_triCount > 0) pos = fenceReseed(v_uv);
            else pos = texture(u_seed, v_uv).xy;
@@ -353,23 +359,15 @@ export class ParticleSim {
     }
     this.setSeed(uv, reseedNow);
   }
+  private resetRequested = false;
   reseed() {
-    if (!this.seedUV.length) return;
     const gl = this.gl;
-    const data = new Float32Array(this.count * 4);
-    const pairs = this.seedUV.length / 2;
-    for (let i = 0; i < this.count; i++) {
-      const k = (Math.random() * pairs) | 0;
-      data[i * 4 + 0] = this.seedUV[k * 2];
-      data[i * 4 + 1] = this.seedUV[k * 2 + 1];
-      data[i * 4 + 2] = Math.random() * this.life;
-      data[i * 4 + 3] = Math.random();
-    }
-    gl.bindTexture(gl.TEXTURE_2D, this.posA);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.posDim, this.posDim, gl.RGBA, gl.FLOAT, data);
-    gl.bindTexture(gl.TEXTURE_2D, this.posB);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.posDim, this.posDim, gl.RGBA, gl.FLOAT, data);
-    this.posRead = 0;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    // fence 没有 CPU seedUV；下一次推进按当前裁剪后的面积分布重生。
+    if (this.fenceLoaded) this.resetRequested = true;
+    else if (this.seedUV.length) this.setSeed(this.seedUV);
   }
   destroy() {
     this.gl.getExtension("WEBGL_lose_context")?.loseContext();
@@ -385,6 +383,8 @@ export class ParticleSim {
     gl.viewport(0, 0, this.posDim, this.posDim);
     gl.disable(gl.BLEND);
     gl.useProgram(this.progAdvect);
+    this.ui(this.progAdvect, "u_reset", this.resetRequested ? 1 : 0);
+    this.resetRequested = false;
     gl.bindVertexArray(this.quadVAO);
     this.bindTex(this.progAdvect, "u_pos", read, 0);
     this.bindTex(this.progAdvect, "u_seed", this.seedTex, 1);

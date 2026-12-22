@@ -43,7 +43,8 @@ import {buildParticleData} from './lib/particle-data'
 import {MeshLayer, colors, levelColors} from './lib/mesh-layer'
 import {FlowLayer, flowArrows, flowColors, flowName} from './lib/flow-layer'
 
-const viewer = usemapStore().getCesiumViewer()
+const mapStore = usemapStore()
+const viewer = mapStore.getCesiumViewer()
 const defaults = () => ({field: 'Depth', scalar: true, elevation: false, grid: false,
   opacity: 1, lineColor: '#ffffff', alpha: 0.1})
 const arrowDefaults = () => ({show: true, opacity: 1, spacing: 15, size: 20, minSize: 10, maxSize: 20,
@@ -125,40 +126,58 @@ function style() {
   viewer.scene.requestRender()
 }
 
+type FramePair = { i: number; j: number; blend: number; update?: (blend: number) => void }
+let currentPair: FramePair | undefined
+
 async function renderTime() {
   if (!data || !mesh) return
-  const id = ++revision
+  const model = data, layer = mesh
   const {field, scalar} = settings
-  const {times, frame, ranges} = data
+  const {times, frame, ranges} = model
   const end = times.findIndex(t => t >= time.value)
   const j = end < 0 ? times.length-1 : end
   const i = Math.max(0, j-1)
   const blend = i === j ? 0 : (time.value-times[i])/(times[j]-times[i])
-  const pair = (name: string) => Promise.all([frame(name, i), frame(name, j)])
+  // 场景、字段和显示模式变化由 dispose/changeField 主动失效。
+  if (currentPair?.i === i && currentPair.j === j) {
+    currentPair.blend = blend
+    try { currentPair.update?.(blend) } catch (e) { fail(e) }
+    return
+  }
+  const id = ++revision
+  const active: FramePair = { i, j, blend }
+  currentPair = active
+  const pair = (name: string) => {
+    const first = frame(name, i)
+    return Promise.all([first, i === j ? first : frame(name, j)])
+  }
   busy.value = true
   try {
     const [values, vectors] = await Promise.all([scalar && !particles.enabled && pair(field), (particles.enabled || arrows.show) && pair(flowName)])
     if (revision !== id) return
-    if (mesh.waterLevel !== (field === 'Water Level') || !limits.value.length) {
+    if (layer.waterLevel !== (field === 'Water Level') || !limits.value.length) {
       const [min, max] = ranges[field]
-      mesh.waterLevel = field === 'Water Level'
-      mesh.breaks = mesh.waterLevel ? colors.map((_, k) => min + (max-min)*k/5) : [0.01, 0.5, 1, 2, 3]
-      limits.value = [...mesh.breaks, mesh.waterLevel ? max : Infinity]
+      layer.waterLevel = field === 'Water Level'
+      layer.breaks = layer.waterLevel ? colors.map((_, k) => min + (max-min)*k/5) : [0.01, 0.5, 1, 2, 3]
+      limits.value = [...layer.breaks, layer.waterLevel ? max : Infinity]
     }
-    if (values) mesh.setFrame(values[0], values[1], blend)
     style()
-    if (vectors && particles.enabled) {
-      try {
-        particleFrame(data, mesh, vectors[0], vectors[1], blend)
-      } catch (e) {
-        particles.enabled = false
-        switchParticles()
-        particleError.value = `粒子流初始化失败：${e instanceof Error ? e.message : e}`
+    active.update = blend => {
+      if (values) layer.setFrame(values[0], values[1], blend)
+      if (vectors && particles.enabled) {
+        try {
+          particleFrame(model, layer, vectors[0], vectors[1], blend)
+        } catch (e) {
+          particles.enabled = false
+          switchParticles()
+          particleError.value = `粒子流初始化失败：${e instanceof Error ? e.message : e}`
+        }
+      } else if (vectors) {
+        flow ??= new FlowLayer(viewer, model, arrows)
+        flow.setFrame(vectors[0], vectors[1], blend)
       }
-    } else if (vectors) {
-      flow ??= new FlowLayer(viewer, data, arrows)
-      flow.setFrame(vectors[0], vectors[1], blend)
     }
+    active.update(active.blend)
   } catch (e) {
     if (id === revision) fail(e)
   } finally {
@@ -167,6 +186,7 @@ async function renderTime() {
 }
 
 function changeField() {
+  currentPair = undefined
   if (!arrows.show || particles.enabled) { flow?.destroy(); flow = undefined }
   if (mesh) mesh.scalar = false
   void renderTime()
@@ -200,6 +220,7 @@ function seek(seconds: number) {
   time.value = seconds
   stop()
   ++revision
+  currentPair = undefined
   seekTimer = setTimeout(renderTime, 75)
 }
 function reset() {
@@ -211,6 +232,7 @@ function reset() {
 function dispose() {
   stop()
   ++revision
+  currentPair = undefined
   controller?.abort()
   releaseParticles()
   sampling = undefined
@@ -327,9 +349,15 @@ function setupGui() {
 
 onMounted(() => {
   setupGui()
+  // 右下角"全图"跳转到当前场景范围，数据未加载时回到默认视角
+  mapStore.setCurLocate(() => {
+    if (!data) return false
+    locate()
+  })
   void load()
 })
 onBeforeUnmount(() => {
+  mapStore.setCurLocate(null)
   dispose()
   gui?.destroy()
 })

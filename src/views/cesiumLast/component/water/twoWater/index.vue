@@ -150,8 +150,19 @@ let meta: Meta | null = null;
 let startT = 0;
 /** 重建图层(切工况/模式/粒子数)前保存相机, 重建后恢复, 避免每次 flyTo 重置视口 */
 let savedCam: { pos: Cesium.Cartesian3; hpr: Cesium.HeadingPitchRoll } | null = null;
-/** 防重入: 图层重建期间忽略新的切换请求(lil-gui 常驻, 加载中仍可点) */
-let building = false;
+/** 新请求取消未完成的重建，只有最后一次可以提交结果 */
+let build: AbortController | null = null;
+let terrainReady = false;
+const debugLayers = window as Window & { __tsLayer?: TimeSeriesLayer; __pLayer?: ParticleFlowLayer };
+
+function disposeLayer() {
+  const layer = layerRef.value;
+  if (!layer) return;
+  if (debugLayers.__pLayer === layer) delete debugLayers.__pLayer;
+  if (debugLayers.__tsLayer === layer) delete debugLayers.__tsLayer;
+  layerRef.value = null;
+  layer.destroy();
+}
 
 // lil-gui 逻辑
 let gui: GUI | null = null;
@@ -230,15 +241,15 @@ const showTilt = ref(true);
 let tiltset: Cesium.Cesium3DTileset | null = null;
 let tiltLoading = false;
 /** 组件已卸载: viewer 是共享实例, 在途加载完成后不得再上屏 */
-let tiltAborted = false;
+let disposed = false;
 
 async function loadTiltModel() {
-  if (tiltLoading || tiltAborted) return;
+  if (!showTilt.value || tiltset || tiltLoading || disposed) return;
   tiltLoading = true;
   try {
     const ts = await Cesium.Cesium3DTileset.fromUrl(`${import.meta.env.VITE_APP_GISDATA}/jz/3dtiles/tileset.json`, {
       skipLevelOfDetail: true,
-      maximumMemoryUsage: 1024,
+      cacheBytes: 1024 * 1024 * 1024,
       maximumScreenSpaceError: 25,
       loadSiblings: true,
       cullRequestsWhileMoving: true,
@@ -248,9 +259,11 @@ async function loadTiltModel() {
       dynamicScreenSpaceError: true,
       preloadWhenHidden: true,
     });
-    tiltset = ts;
-    if (showTilt.value && !tiltAborted) viewer.scene.primitives.add(ts);
-    else ts.destroy(); // 加载完成前已被关闭/卸载
+    if (!showTilt.value || disposed) ts.destroy();
+    else {
+      viewer.scene.primitives.add(ts);
+      tiltset = ts;
+    }
   } catch (e) {
     console.error("倾斜摄影加载失败", e);
   } finally {
@@ -279,14 +292,15 @@ function onShowTilt(v: boolean) {
 }
 
 async function buildLayer() {
-  if (building) return;
-  building = true;
+  if (disposed || !terrainReady) return;
+  build?.abort();
+  build = new AbortController();
+  const {signal} = build;
   scenarioCtrl?.disable();
   seriesCtrl?.disable();
   ready.value = false;
   if (layerRef.value) saveCam(); // 仅当存在旧图层时保留当前视角
-  layerRef.value?.destroy();
-  layerRef.value = null;
+  disposeLayer();
 
   try {
     if (mode.value === "particle") {
@@ -308,10 +322,11 @@ async function buildLayer() {
           pStats.canvas = s.canvas;
           pStats.view = s.view;
         },
-      });
+      }, signal);
+      if (signal.aborted) { layer.destroy(); return; }
       meta = layer.meta;
       layerRef.value = markRaw(layer);
-      (window as unknown as { __pLayer?: ParticleFlowLayer }).__pLayer = layer;
+      debugLayers.__pLayer = layer;
       if (showFence.value) layer.showFenceOverlay(true);
       duration.value = layer.times[layer.times.length - 1] || 0;
       startT = layer.startT;
@@ -330,7 +345,8 @@ async function buildLayer() {
         dataDir: scenario.value,
         variable: variable.value,
         alpha: opacity.value, // 不传 displayRange: 层内默认即 meta.ranges 实际值域
-      });
+      }, signal);
+      if (signal.aborted) { layer.destroy(); return; }
       // 色带 min/max 一律读 meta: min=ranges.min(H 由管线写死 0), max=p95(抗离群, 缺省回退数据 max)
       const r = layer.meta.ranges[variable.value] ?? {min: 0, max: 1};
       const rmax = r.p95 ?? r.max;
@@ -339,7 +355,7 @@ async function buildLayer() {
       displayMax.value = Math.round(rmax);
       meta = layer.meta;
       layerRef.value = markRaw(layer);
-      (window as unknown as { __tsLayer?: TimeSeriesLayer }).__tsLayer = layer;
+      debugLayers.__tsLayer = layer;
       duration.value = layer.times[layer.times.length - 1];
       startT = 0;
       startTime.value = toPanelTime(startT);
@@ -348,30 +364,41 @@ async function buildLayer() {
       guiStats.hint = `${guiStats.chunks} 分块 · GPU 相邻帧插值`;
     }
     ready.value = true;
-    await syncStations(); // 水位站点(仅随工况变化): 失败不阻塞主图层
+    await syncStations(signal); // 水位站点(仅随工况变化): 失败不阻塞主图层
+    if (signal.aborted) return;
     if (savedCam) restoreCam(); // 切工况/模式: 保持原视口
     else layerRef.value?.flyTo(); // 首次加载: 飞到图层范围
     // 图层已建: 停止播放并归零到图层起始(面板经 setYbTime 同步, watch 变化时回发 timeChange, 幂等)
     prolusionStore.stopYbPlay();
     updateTime(startT);
     prolusionStore.setYbTime({curTime: toPanelTime(startT)});
+    return signal;
+  } catch (error) {
+    if (signal.aborted) return;
+    disposeLayer();
+    ready.value = false;
+    console.error("水动力图层加载失败", error);
   } finally {
-    building = false;
-    scenarioCtrl?.enable();
-    seriesCtrl?.enable();
+    if (!signal.aborted) {
+      // 保留当前代次，后续重建或卸载也能使深链回调失效。
+      scenarioCtrl?.enable();
+      seriesCtrl?.enable();
+    }
   }
 }
 
 /** 加载/重建水位站点图层(extract.json): 仅工况变化时重新拉取, 缺失/失败只打日志不阻塞主图层. */
-async function syncStations() {
+async function syncStations(signal: AbortSignal) {
   if (stationsScenario === scenario.value && stationLayerRef.value) return;
   stationLayerRef.value?.destroy();
   stationLayerRef.value = null;
   try {
-    stationLayerRef.value = await ExtractStations.create({viewer: viewer!, dataDir: scenario.value, mapType: mapStore.mapType});
+    const stations = await ExtractStations.create({viewer: viewer!, dataDir: scenario.value, mapType: mapStore.mapType}, signal);
+    if (signal.aborted) return stations.destroy();
+    stationLayerRef.value = stations;
     stationsScenario = scenario.value;
   } catch (e) {
-    console.error("extract.json 水位站点加载失败", e);
+    if (!signal.aborted) console.error("extract.json 水位站点加载失败", e);
   }
 }
 
@@ -411,7 +438,7 @@ function dumpCamera() {
   const hdg = Cesium.Math.toDegrees(c.heading).toFixed(1);
   const pit = Cesium.Math.toDegrees(c.pitch).toFixed(1);
   const rll = Cesium.Math.toDegrees(c.roll).toFixed(1);
-  const stats = (window as unknown as { __pLayer?: ParticleFlowLayer }).__pLayer?.getStats?.();
+  const stats = debugLayers.__pLayer?.getStats?.();
   console.log("%c=== 相机姿态 ===", "color:#0af;font-weight:bold");
   console.log(`位置: lon=${lon}  lat=${lat}  hgt=${hgt}m`);
   console.log(`姿态: heading=${hdg}°  pitch=${pit}°  roll=${rll}°`);
@@ -559,34 +586,41 @@ onMounted(async () => {
   prolusionStore.setYbTime(PLAY_BACK_2D);
   initGui();
 
-  viewer.terrainProvider = await Cesium.CesiumTerrainProvider.fromUrl(import.meta.env.VITE_APP_GISDATA + '/jz/dem')
+  mapStore.setCurLocate(flyTo);
+  const terrain = await Cesium.CesiumTerrainProvider.fromUrl(import.meta.env.VITE_APP_GISDATA + '/jz/dem')
+    .catch(error => { if (!disposed) console.error("地形加载失败，沿用当前地形", error); });
+  if (disposed) return;
+  if (terrain) viewer.terrainProvider = terrain;
+  terrainReady = true;
   loadTiltModel(); // 倾斜摄影默认加载(异步, 不阻塞图层构建)
   // 调试用深链: #/prolusionkz?t=12000 初始定位到某时刻(秒)
   const hashQ = window.location.hash.split("?")[1];
   const tParam = hashQ ? new URLSearchParams(hashQ).get("t") : null;
   const deepT = tParam ? Math.max(0, parseFloat(tParam) || 0) : null;
 
-  await buildLayer();
+  const initialBuild = await buildLayer();
+  if (disposed) return;
+  postRenderRemover = viewer.scene.postRender.addEventListener(() => drawMinimap());
 
   // 等 ybPanl 挂载完成(initTimeRang 已跑)后经 store 定位到深链时刻
   if (deepT !== null) {
     await nextTick();
+    if (disposed || !initialBuild || initialBuild.aborted || !ready.value) return;
     prolusionStore.setYbTime({curTime: Math.min(deepT * 1e3, toPanelTime(duration.value))});
   }
-
-  // 鹰眼图: 每帧相机变化后重绘
-  postRenderRemover = viewer.scene.postRender.addEventListener(() => drawMinimap());
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  build?.abort();
+  if (mapStore.curLocate === flyTo) mapStore.setCurLocate(null);
   gui?.destroy();
-  tiltAborted = true;
   destroyTilt();
   prolusionStore.stopYbPlay();
   prolusionStore.setYbTime(PLAY_BACK_DEFAULT);
   document.documentElement.style.fontSize = prevRootFontSize;
   postRenderRemover?.();
-  layerRef.value?.destroy();
+  disposeLayer();
   stationLayerRef.value?.destroy(); // viewer 是共享实例, 卸载时摘除站点 datasource
 });
 </script>

@@ -1,9 +1,9 @@
 import * as Cesium from "cesium";
-import type { DecodeResult } from "./lerc.worker";
+import { ChunkDecoder } from "./chunk-decoder";
 import { ParticleSim } from "./particle-sim";
 import { loadFence, type FenceMeta } from "./fence";
 import { quadGeometry, uvToGeo, geoToUV, cornersFromBBox, terrainGridGeometry, getHeightGrid, heightAt, sampleZValid, type Corners, type HeightGrid } from "./geo";
-const FRAME_CAP = 50;
+const CHUNK_CAP = 6; // U/V/Z 各两个文件，覆盖跨块帧对
 const MAX_CANVAS_SIDE = 4096;
 const MIN_CANVAS_SIDE = 96;
 const VIEW_PAD = 0.05;
@@ -77,11 +77,11 @@ export class ParticleFlowLayer {
   private framesU: Frame[] = [];
   private framesV: Frame[] = [];
   private chunkFrames = new Map<string, Frame[]>(); 
-  private worker: Worker;
-  private taskSeq = 0;
-  private taskPending = new Map<number, (r: DecodeResult) => void>();
-  private cache = new Map<string, Float32Array>(); 
-  private chunkInflight = new Map<string, Promise<Float32Array[] | null>>();
+  private decoder = new ChunkDecoder();
+  private cache = new Map<string, Float32Array[]>();
+  private requested = new Set<string>();
+  private displayed = new Set<string>();
+  private chunkInflight = new Map<string, Promise<Float32Array[]>>();
   private currentPairKey: string | null = null;
   private loadingPairKey: string | null = null;
   private token = 0;
@@ -114,35 +114,44 @@ export class ParticleFlowLayer {
     this.alpha = opts.alpha ?? 1;
     this.followView = opts.followView ?? true;
     this.onViewChange = opts.onViewChange;
-    this.worker = new Worker(new URL("./lerc.worker.ts", import.meta.url), { type: "module" });
-    this.worker.onmessage = (e: MessageEvent<DecodeResult>) => {
-      const r = e.data;
-      const cb = this.taskPending.get(r.taskId);
-      if (cb) { this.taskPending.delete(r.taskId); cb(r); }
-    };
   }
-  static async create(opts: ParticleOptions): Promise<ParticleFlowLayer> {
+  static async create(opts: ParticleOptions, signal?: AbortSignal): Promise<ParticleFlowLayer> {
     const layer = new ParticleFlowLayer(opts);
-    const resp = await fetch(`${layer.base}meta.json`);
-    layer.meta = (await resp.json()) as Meta;
-    layer.corners = layer.meta.corners ? layer.meta.corners : cornersFromBBox(layer.meta.bbox);
-    layer.speedMax = opts.speedMax ?? layer.meta.ranges.speed?.max ?? 3;
-    layer.buildFrames();
-    const { width, height } = layer.meta.grid;
-    layer.sim = new ParticleSim(width, height, opts.count ?? 262144);
-    layer.sim.cellsize = layer.meta.grid.cellsize ?? 5;
-    layer.sim.minSpeed = layer.meta.ranges.speed?.min ?? 0.001;
-    layer.applyParams(opts);
-    // 有 Z 水位数据时水面高程直接取模型 Z, 不再采样地形; 仅无 Z 的旧工况用地形兜底
-    if (layer.framesZ.length === 0) {
-      layer.heightGrid = await getHeightGrid(layer.viewer.terrainProvider, layer.corners, layer.base);
+    const cancel = () => layer.destroy();
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      signal?.throwIfAborted();
+      const resp = await fetch(`${layer.base}meta.json`, { signal: layer.decoder.signal });
+      if (!resp.ok) throw new Error(`meta.json: ${resp.status}`);
+      layer.meta = (await resp.json()) as Meta;
+      layer.decoder.signal.throwIfAborted();
+      layer.corners = layer.meta.corners ? layer.meta.corners : cornersFromBBox(layer.meta.bbox);
+      layer.speedMax = opts.speedMax ?? layer.meta.ranges.speed?.max ?? 3;
+      layer.buildFrames();
+      const { width, height } = layer.meta.grid;
+      layer.sim = new ParticleSim(width, height, opts.count ?? 262144);
+      layer.sim.cellsize = layer.meta.grid.cellsize ?? 5;
+      layer.sim.minSpeed = layer.meta.ranges.speed?.min ?? 0.001;
+      layer.applyParams(opts);
+      // 有 Z 水位数据时水面高程直接取模型 Z, 不再采样地形; 仅无 Z 的旧工况用地形兜底
+      if (layer.framesZ.length === 0) {
+        layer.heightGrid = await getHeightGrid(layer.viewer.terrainProvider, layer.corners, layer.base);
+      }
+      layer.decoder.signal.throwIfAborted();
+      layer.buildPrimitive();
+      await layer.loadFence();
+      layer.decoder.signal.throwIfAborted();
+      layer.startLoop();
+      layer.startT = opts.startTime ?? layer.times[20] ?? layer.times[layer.times.length - 1] ?? 0;
+      await layer.setTime(layer.startT);
+      layer.decoder.signal.throwIfAborted();
+      return layer;
+    } catch (error) {
+      layer.destroy();
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
     }
-    layer.buildPrimitive();
-    await layer.loadFence();
-    layer.startLoop();
-    layer.startT = opts.startTime ?? layer.times[20] ?? layer.times[layer.times.length - 1] ?? 0;
-    await layer.setTime(layer.startT);
-    return layer;
   }
   applyParams(p: ParticleParams) {
     const s = this.sim;
@@ -161,7 +170,8 @@ export class ParticleFlowLayer {
     }
   }
   private async loadFence() {
-    const tris = await loadFence(this.meta.fence, this.base);
+    const tris = await loadFence(this.meta.fence, this.base, this.decoder.signal);
+    this.decoder.signal.throwIfAborted();
     if (tris) {
       this.fenceTris = tris;
       this.sim.setFenceTriangles(tris);
@@ -439,8 +449,9 @@ export class ParticleFlowLayer {
     const w = this.sim.W, h = this.sim.H;
     if (this.primitive) { this.viewer.scene.primitives.remove(this.primitive); this.primitive = undefined; }
     if (!this.trailTex || this.trailTex.width !== w || this.trailTex.height !== h) {
+      const previous = this.trailTex, context = this.viewer.scene.context;
       this.trailTex = new Cesium.Texture({
-        context: this.viewer.scene.context,
+        context,
         width: w, height: h,
         pixelFormat: Cesium.PixelFormat.RGBA,
         pixelDatatype: Cesium.PixelDatatype.UNSIGNED_BYTE,
@@ -455,6 +466,11 @@ export class ParticleFlowLayer {
       });
       this.trailTex.generateMipmap();
       this.material!.uniforms.u_trail = this.trailTex;
+      if (previous) {
+        // 让 Material 先释放已接管的旧纹理；尚未绘制过的由图层释放。
+        (this.material as Cesium.Material & { update(ctx: unknown): void }).update(context);
+        if (!previous.isDestroyed()) previous.destroy();
+      }
     }
     const { x0, y0, x1, y1 } = this.view;
     const c = this.corners;
@@ -552,49 +568,37 @@ export class ParticleFlowLayer {
       }
     });
   }
-  private requestDecode(bytes: ArrayBuffer): Promise<DecodeResult> {
-    const taskId = ++this.taskSeq;
-    return new Promise((resolve) => {
-      this.taskPending.set(taskId, resolve);
-      this.worker.postMessage({ taskId, bytes }, [bytes]);
-    });
-  }
-  private decodeChunk(file: string, vname: VarName): Promise<Float32Array[] | null> {
+  private decodeChunk(file: string): Promise<Float32Array[]> {
+    const hit = this.cache.get(file);
+    if (hit) {
+      this.cache.delete(file);
+      this.cache.set(file, hit);
+      return Promise.resolve(hit);
+    }
     const inflight = this.chunkInflight.get(file);
     if (inflight) return inflight;
-    const list = this.chunkFrames.get(file);
-    if (!list) return Promise.resolve(null);
-    const p = (async () => {
-      try {
-        const resp = await fetch(`${this.base}${file}`);
-        if (!resp.ok) throw new Error(`fetch ${file} -> ${resp.status}`);
-        const bytes = await resp.arrayBuffer();
-        const d = await this.requestDecode(bytes);
-        if (!d.ok || !d.pixels) throw new Error(d.error || "decode failed");
-        for (let k = 0; k < list.length && k < d.pixels.length; k++) {
-          const key = `${vname}:${list[k].gidx}`;
-          this.cache.delete(key);
-          this.cache.set(key, d.pixels[k]);
-        }
-        while (this.cache.size > FRAME_CAP) this.cache.delete(this.cache.keys().next().value as string);
-        return d.pixels;
-      } finally {
-        this.chunkInflight.delete(file);
+    const task = this.decoder.decode(this.base + file).then(({ pixels }) => {
+      this.decoder.signal.throwIfAborted();
+      if (pixels.length !== this.chunkFrames.get(file)?.length) throw new Error(`Incomplete chunk: ${file}`);
+      this.cache.set(file, pixels);
+      // 跳播优先保住最新目标，其次保留仍在显示的块；迟到的预取可自行淘汰。
+      if (this.cache.size > CHUNK_CAP) {
+        const keys = [...this.cache.keys()].filter(k => !this.requested.has(k));
+        this.cache.delete(keys.find(k => !this.displayed.has(k)) ?? keys[0]);
       }
-    })();
-    this.chunkInflight.set(file, p);
-    return p;
+      return pixels;
+    }).finally(() => this.chunkInflight.delete(file));
+    this.chunkInflight.set(file, task);
+    return task;
   }
-  private async getFrame(vname: VarName, gidx: number): Promise<Float32Array | undefined> {
-    const key = `${vname}:${gidx}`;
-    const hit = this.cache.get(key);
-    if (hit) { this.cache.delete(key); this.cache.set(key, hit); return hit; }
+  private async getFrame(vname: VarName, gidx: number) {
     const frames = vname === "U" ? this.framesU : vname === "V" ? this.framesV : this.framesZ;
-    const pixels = await this.decodeChunk(frames[gidx].file, vname);
-    return pixels?.[frames[gidx].band];
+    const { file, band } = frames[gidx];
+    const pixels = await this.decodeChunk(file);
+    return pixels[band];
   }
   async setTime(t: number): Promise<void> {
-    if (this.times.length === 0) return;
+    if (this.destroyed || this.times.length === 0) return;
     const tc = Math.min(Math.max(t, this.times[0]), this.times[this.times.length - 1]);
     this.curT = tc;
     let i = 0;
@@ -604,6 +608,8 @@ export class ParticleFlowLayer {
     this.targetBlend = i === j ? 0 : span > 0 ? (tc - this.times[i]) / span : 0;
     const key = `${i}:${j}`;
     if (this.currentPairKey === key) {
+      if (this.loadingPairKey) { this.token++; this.loadingPairKey = null; }
+      this.requested = this.displayed;
       this.sim.blend = this.targetBlend;
       // 同一帧对内 blend 连续变化时按阈值节流重建水面几何, 避免每 tick 重建
       if (this.zi && Math.abs(this.targetBlend - this.lastZBlend) >= Z_BLEND_EPS) this.updateZGrid();
@@ -611,13 +617,16 @@ export class ParticleFlowLayer {
     }
     if (this.loadingPairKey === key) return; 
     this.loadingPairKey = key;
-    void this.ensurePair(i, j, key);
+    return this.ensurePair(i, j, key);
   }
   private async ensurePair(i: number, j: number, key: string): Promise<void> {
     const token = ++this.token;
     try {
       const gzi = this.zGidx(i);
       const gzj = this.zGidx(j);
+      this.requested = new Set([this.framesU[i].file, this.framesU[j].file, this.framesV[i].file, this.framesV[j].file]);
+      if (gzi !== null) this.requested.add(this.framesZ[gzi].file);
+      if (gzj !== null) this.requested.add(this.framesZ[gzj].file);
       const [ui, uj, vi, vj, zri, zrj] = await Promise.all([
         this.getFrame("U", i), this.getFrame("U", j),
         this.getFrame("V", i), this.getFrame("V", j),
@@ -654,27 +663,27 @@ export class ParticleFlowLayer {
         if (uvs.length) this.sim.setSeed(uvs, false);
         this.seeded = this.seeded || cells.length > 0;
       }
+      this.displayed = this.requested;
       this.currentPairKey = key;
       if (this.loadingPairKey === key) this.loadingPairKey = null;
       this.sim.blend = this.targetBlend;
       this.updateZGrid();
-      this.prefetchNext(i, j);
+      this.prefetchNext(j);
     } catch (e) {
-      if (this.loadingPairKey === key) this.loadingPairKey = null;
+      if (token !== this.token) return;
+      this.loadingPairKey = null;
+      if (!this.currentPairKey) throw e;
+      console.warn("Water frame load failed", e);
     }
   }
-  private prefetchNext(i: number, j: number) {
+  private prefetchNext(j: number) {
     const next = j + 1;
     if (next >= this.framesU.length) return;
     for (const [vname, frames] of [["U", this.framesU] as const, ["V", this.framesV] as const, ["Z", this.framesZ] as const]) {
       const idx = vname === "Z" ? this.zGidx(next) : next;
       if (idx === null || idx >= frames.length) continue;
       const file = frames[idx].file;
-      if (this.cache.has(`${vname}:${idx}`)) continue;
-      const list = this.chunkFrames.get(file);
-      if (!list) continue;
-      const anyCached = list.some((f) => this.cache.has(`${vname}:${f.gidx}`));
-      if (!anyCached) void this.decodeChunk(file, vname);
+      if (!this.cache.has(file)) void this.decodeChunk(file).catch(() => { /* 正式读取时重试 */ });
     }
   }
   private flowCellsOf(u: Float32Array, v: Float32Array): Uint32Array {
@@ -695,7 +704,7 @@ export class ParticleFlowLayer {
     if (max !== undefined) this.applyParams({ speedMax: max });
   }
   reseed() {
-    this.sim?.reseed();
+    if (!this.destroyed) this.sim?.reseed();
   }
   flyTo() {
     const g = uvToGeo(this.corners, 0.5, 0.5);
@@ -708,7 +717,9 @@ export class ParticleFlowLayer {
     return {
       particles: this.sim.count,
       posDim: this.sim.posDim,
-      cachedUVFrames: this.cache.size,
+      cachedUVFrames: [...this.cache.values()].reduce((n, bands) => n + bands.length, 0),
+      cachedChunks: this.cache.size,
+      chunkCap: CHUNK_CAP,
       speedMax: this.speedMax,
       seeded: this.seeded,
       canvas: `${this.sim.W}×${this.sim.H}`,
@@ -717,20 +728,23 @@ export class ParticleFlowLayer {
     };
   }
   destroy() {
+    if (this.destroyed) return;
     this.token++;
     this.destroyed = true;
+    this.decoder.destroy();
     this.preRenderRemover?.();
     if (this.primitive) this.viewer.scene.primitives.remove(this.primitive);
     if (this.fenceOverlayFull) this.viewer.scene.primitives.remove(this.fenceOverlayFull);
     if (this.fenceOverlayCulled) this.viewer.scene.primitives.remove(this.fenceOverlayCulled);
+    this.material?.destroy();
     if (this.trailTex && !this.trailTex.isDestroyed()) this.trailTex.destroy();
     this.primitive = undefined;
     this.fenceOverlayFull = null;
     this.fenceOverlayCulled = null;
     this.fenceCulledEdges = [];
     this.sim?.destroy();
-    this.worker.terminate();
     this.cache.clear();
-    this.taskPending.clear();
+    this.chunkInflight.clear();
+    this.zi = this.zj = this.zGrid = this.heightGrid = null;
   }
 }

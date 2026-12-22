@@ -5,6 +5,7 @@
 //  - 变量: H / Vel / U / V / Z; U/V 使用发散色带
 //  - 可选网格线叠加(三角网边线, 复用同一套高度)
 import * as Cesium from "cesium";
+import {FrameTextures} from "./frame-textures";
 import type {FrameStore, MeshGeometry, MeshMeta} from "./mesh-data";
 import {variableDisplayRange} from "./mesh-data";
 
@@ -178,6 +179,32 @@ void main() {
 }
 `;
 
+/** 按较小顶点号分桶，桶内用索引串起已写入的边；0 表示链尾。 */
+export function gridIndices(triangles: Uint32Array, vertexCount: number) {
+    const heads = new Uint32Array(vertexCount);
+    const next = new Uint32Array(triangles.length);
+    const indices = new Uint32Array(triangles.length * 2);
+    let length = 0;
+    function add(a: number, b: number) {
+        if (a === b) return;
+        const lo = Math.min(a, b), hi = Math.max(a, b);
+        for (let edge = heads[lo]; edge; edge = next[edge - 1]) {
+            if (indices[edge * 2 - 1] === hi) return;
+        }
+        next[length / 2] = heads[lo];
+        indices[length++] = lo;
+        indices[length++] = hi;
+        heads[lo] = length / 2;
+    }
+    for (let k = 0; k < triangles.length; k += 3) {
+        const a = triangles[k], b = triangles[k + 1], c = triangles[k + 2];
+        add(a, b);
+        add(a, c);
+        add(b, c);
+    }
+    return indices.subarray(0, length);
+}
+
 export interface MeshLayerOptions {
     viewer: Cesium.Viewer;
     meta: MeshMeta;
@@ -213,8 +240,7 @@ export class MeshLayer {
 
     // 动态状态 (uniform getter 直接读这些字段)
     private blend = 0;
-    private frameA = -1;
-    private frameB = -1;
+    private textures!: FrameTextures<Cesium.Texture>;
     private varCode = 0;
     private modeCode = 0;
     private minVal = 0;
@@ -226,7 +252,8 @@ export class MeshLayer {
     private texW: number;
     private texH: number;
     private zFallback: number;
-    private gridColor = Cesium.Color.fromCssColorString("rgba(255,255,255,0.15)");
+    // 近似原内部边两次叠加的透明度；单次绘制的外边界也会略亮。
+    private gridColor = Cesium.Color.WHITE.withAlpha(1 - (1 - 0.15) ** 2);
     private lineOffset = 0.25;
     private meshRef: MeshGeometry;
 
@@ -308,15 +335,7 @@ export class MeshLayer {
             indexDatatype: Cesium.IndexDatatype.UNSIGNED_INT,
         });
         this.buffers.push(triIndexBuf);
-        // 网格线索引(每条边两次: a-b, a-c, b-c)
-        const lineIdx = new Uint32Array(M * 6);
-        for (let t = 0; t < M; t++) {
-            const a = triangles[t * 3], b = triangles[t * 3 + 1], c = triangles[t * 3 + 2];
-            const o = t * 6;
-            lineIdx[o] = a; lineIdx[o + 1] = b;
-            lineIdx[o + 2] = a; lineIdx[o + 3] = c;
-            lineIdx[o + 4] = b; lineIdx[o + 5] = c;
-        }
+        const lineIdx = gridIndices(triangles, N);
         const lineIndexBuf = Cesium.Buffer.createIndexBuffer({
             context: ctx,
             typedArray: lineIdx,
@@ -404,6 +423,8 @@ export class MeshLayer {
         });
         this.dataTex0 = mkDataTex();
         this.dataTex1 = mkDataTex();
+        this.textures = new FrameTextures(this.dataTex0, this.dataTex1,
+            (tex, id) => this.uploadTexture(tex, this.frames.packed(id)));
         this.placeholderTex = new Cesium.Texture({
             context: ctx,
             source: {width: 1, height: 1, arrayBufferView: new Uint8Array(4)},
@@ -452,8 +473,8 @@ export class MeshLayer {
 
         // ---- DrawCommand ----
         const uniformMap = {
-            u_tex0: () => this.dataTex0,
-            u_tex1: () => this.dataTex1,
+            u_tex0: () => this.textures.first,
+            u_tex1: () => this.textures.second,
             u_blend: () => this.blend,
             u_texW: () => this.texW,
             u_zFallback: () => this.zFallback,
@@ -486,7 +507,7 @@ export class MeshLayer {
             renderState: this.lineRS,
             modelMatrix: Cesium.Matrix4.IDENTITY,
             pass: Cesium.Pass.TRANSLUCENT,
-            count: M * 6,
+            count: lineIdx.length,
             primitiveType: Cesium.PrimitiveType.LINES,
             boundingVolume: this.boundingSphere,
             owner: this,
@@ -520,12 +541,7 @@ export class MeshLayer {
     setTime(t: number) {
         const {i, j, blend} = this.frames.locateTime(t);
         this.blend = blend;
-        if (i !== this.frameA || j !== this.frameB) {
-            this.frameA = i;
-            this.frameB = j;
-            this.uploadTexture(this.dataTex0, this.frames.packed(i));
-            this.uploadTexture(this.dataTex1, this.frames.packed(j));
-        }
+        this.textures.update(i, j);
     }
 
     private uploadTexture(tex: Cesium.Texture, data: Float32Array) {

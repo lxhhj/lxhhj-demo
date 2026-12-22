@@ -2,24 +2,25 @@
  * @description 流体体渲染
  */
 import * as Cesium from "cesium";
+import {createParams, colorToLinear} from "./params";
+
+// 捕抓高度图时正交相机覆盖的高程范围(米)，需容纳全球地形
+const CAPTURE_MIN_HEIGHT = -1000;
+const CAPTURE_MAX_HEIGHT = 15000;
 
 export class FluidRenderer {
     static DEFAULTS = {
         width: 1024,
         height: 1024,
-        dimensions: new Cesium.Cartesian3(2500, 2500, 2500),
-        heightRange: [0, 2000],
-        fluidParams: new Cesium.Cartesian4(0.995, 0.25, 0.0001, 0.1),
-        customParams: new Cesium.Cartesian4(10, 20, 0.2, 10),
-        lonLat: [120.20998865783179, 30.13650797533829],
-        timeStep: 0.3,
-        waterSize: 0.005
+        extent: 10000,
+        lonLat: [120.20998865783179, 30.13650797533829]
     };
 
     constructor(viewer, options = {}) {
         if (!viewer) throw new Error("Cesium Viewer is required");
 
         this.viewer = viewer;
+        this.params = options.params || createParams();
         this._initConfiguration(options);
         this._initState();
         this._createResources();
@@ -28,35 +29,35 @@ export class FluidRenderer {
 
     // 初始化配置参数
     _initConfiguration(options) {
+        const extent = options.extent || FluidRenderer.DEFAULTS.extent;
         this.config = {
             resolution: new Cesium.Cartesian2(
                 options.width || FluidRenderer.DEFAULTS.width,
                 options.height || FluidRenderer.DEFAULTS.height
             ),
-            dimensions: options.dimensions || FluidRenderer.DEFAULTS.dimensions.clone(),
-            heightRange: {
-                min: options.minHeight || FluidRenderer.DEFAULTS.heightRange[0],
-                max: options.maxHeight || FluidRenderer.DEFAULTS.heightRange[1]
-            },
-            fluidParams: options.fluidParams || FluidRenderer.DEFAULTS.fluidParams.clone(),
-            customParams: options.customParams || FluidRenderer.DEFAULTS.customParams.clone(),
-            lonLat: options.lonLat || [...FluidRenderer.DEFAULTS.lonLat],
-            timeStep: options.timeStep || FluidRenderer.DEFAULTS.timeStep,
-            waterSize: options.waterSize || FluidRenderer.DEFAULTS.waterSize
+            extent: extent,
+            // z 与 heightRange 在高度图捕抓后按实际地形自动拟合
+            dimensions: new Cesium.Cartesian3(extent, extent, 0),
+            heightRange: {min: 0, max: 0},
+            lonLat: options.lonLat || [...FluidRenderer.DEFAULTS.lonLat]
         };
     }
 
     // 初始化运行状态
     _initState() {
-        this._frameCount = 0;
         this._isActive = true;
         this._time = 0;
+        this._startTime = performance.now();
+        this._simFrame = -1; // 模拟步号，步号为 0 时按当前水深初始化
+        this._source = undefined;
+        this.sourceEntity = undefined;
     }
 
     // 创建图形资源
     _createResources() {
         this._createTextures();
-        this._setupHeightMap();
+        this.heightMapCamera = this._createOrthographicCamera();
+        this._fitHeightRange(this._generateHeightMapTexture());
         this._createDebugVisualization();
     }
 
@@ -84,44 +85,42 @@ export class FluidRenderer {
         };
     }
 
-    // 设置高度图系统
-    _setupHeightMap() {
-        this.heightMapCamera = this._createOrthographicCamera();
-        this._heightMap = this._generateHeightMapTexture();
-    }
-
-    // 生成高度图纹理
+    // 生成高度图纹理，并回读地形高程范围 {min, max}
     _generateHeightMapTexture() {
         const context = this.viewer.scene.context;
-        const fbo = RenderUtil.createDepthFramebuffer(
-            context,
-            this.config.resolution.x,
-            this.config.resolution.y
-        );
+        const width = this.config.resolution.x;
+        const height = this.config.resolution.y;
+        const fbo = RenderUtil.createDepthFramebuffer(context, width, height);
 
         // 保存原始状态
         const passState = this.viewer.scene._view.passState;
         const originalCamera = this.viewer.scene.camera;
-        const originalFramebuffer = context._currentFramebuffer;
+        const originalFramebuffer = passState.framebuffer;
         const originalViewport = passState.viewport;
         // 配置渲染状态
-        passState.viewport.x = 0;
-        passState.viewport.y = 0;
-        passState.viewport.width = this.config.resolution.x
-        passState.viewport.height = this.config.resolution.y
+        passState.viewport = new Cesium.BoundingRectangle(0, 0, width, height);
         passState.framebuffer = fbo;
         this.viewer.scene.camera = this.heightMapCamera;
+
+        // 新建的帧缓冲深度附件内容未定义，必须先清除，否则地形片元只有零星几行能通过深度测试
+        Cesium.ClearCommand.ALL.execute(context, passState);
 
         // 在渲染深度预处理前添加着色器处理
         this._processHeightMapShaders();
         // 执行深度渲染
         this._renderDepthPrepass(passState);
+        // 把地形命令还原为基础程序，避免影响场景的正常渲染和下一次采集
+        this._swappedPrograms.forEach(([command, program]) => command.shaderProgram = program);
+        this._swappedPrograms = undefined;
+
+        // 归约出高程范围，用于自动拟合盒体高度
+        const range = this._reduceHeightRange(context, fbo.getColorTexture(0));
 
         // 创建高度图纹理
         const heightMap = RenderUtil.createTexture({
             context: context,
-            width: this.config.resolution.x,
-            height: this.config.resolution.y,
+            width: width,
+            height: height,
             flipY: false,
             pixelFormat: Cesium.PixelFormat.RGBA,
             pixelDatatype: Cesium.PixelDatatype.FLOAT
@@ -136,7 +135,89 @@ export class FluidRenderer {
         passState.viewport = originalViewport;
         this.viewer.scene.camera = originalCamera;
 
-        return heightMap;
+        // 捕抓用的临时帧缓冲不再需要
+        copyFBO.destroy();
+        fbo.destroy();
+
+        this._heightMap = heightMap;
+        return range;
+    }
+
+    // 求高度图的最小/最大高程 {min, max}：在 GPU 上两级归约到 1 个像素，编码进 RGBA8 再回读。
+    // 不直接回读 float 帧缓冲，该回读在部分显卡/驱动上会得到错行的数据
+    _reduceHeightRange(context, heightTexture) {
+        const size = this.config.resolution.x;
+        const blocks = 32;                               // 第一级输出的边长
+        const blockSize = Math.ceil(size / blocks);      // 每个输出像素负责的输入像素边长
+        const blockTexture = RenderUtil.createTexture({
+            context: context,
+            width: blocks,
+            height: blocks,
+            pixelFormat: Cesium.PixelFormat.RGBA,
+            pixelDatatype: Cesium.PixelDatatype.FLOAT,
+            arrayBufferView: new Float32Array(blocks * blocks * 4)
+        });
+        const resultTexture = RenderUtil.createTexture({context: context, width: 1, height: 1});
+        let min, max;
+        try {
+            RenderUtil.runFullscreenPass(context, `
+                uniform sampler2D u_src;
+                in vec2 v_textureCoordinates;
+                void main() {
+                    ivec2 base = ivec2(gl_FragCoord.xy) * ${blockSize};
+                    float mn = 1.0e9;
+                    float mx = -1.0e9;
+                    for (int j = 0; j < ${blockSize}; j++)
+                    for (int i = 0; i < ${blockSize}; i++) {
+                        float h = texelFetch(u_src, min(base + ivec2(i, j), ivec2(${size - 1})), 0).r;
+                        // 未渲染到地形的像素为 0，跳过
+                        if (h != 0.0) { mn = min(mn, h); mx = max(mx, h); }
+                    }
+                    out_FragColor = vec4(mn, mx, 0.0, 1.0);
+                }`, blockTexture, {u_src: () => heightTexture});
+            RenderUtil.runFullscreenPass(context, `
+                uniform sampler2D u_src;
+                in vec2 v_textureCoordinates;
+                void main() {
+                    float mn = 1.0e9;
+                    float mx = -1.0e9;
+                    for (int j = 0; j < ${blocks}; j++)
+                    for (int i = 0; i < ${blocks}; i++) {
+                        vec2 v = texelFetch(u_src, ivec2(i, j), 0).rg;
+                        mn = min(mn, v.x);
+                        mx = max(mx, v.y);
+                    }
+                    // 归一化到捕抓高程范围后以 16 位定点存入 RGBA
+                    float a = clamp((mn - (${CAPTURE_MIN_HEIGHT}.0)) / ${CAPTURE_MAX_HEIGHT - CAPTURE_MIN_HEIGHT}.0, 0.0, 1.0) * 65535.0;
+                    float b = clamp((mx - (${CAPTURE_MIN_HEIGHT}.0)) / ${CAPTURE_MAX_HEIGHT - CAPTURE_MIN_HEIGHT}.0, 0.0, 1.0) * 65535.0;
+                    out_FragColor = vec4(floor(a / 256.0), mod(a, 256.0), floor(b / 256.0), mod(b, 256.0)) / 255.0;
+                }`, resultTexture, {u_src: () => blockTexture});
+
+            const framebuffer = RenderUtil.createFramebuffer(context, resultTexture);
+            const bytes = context.readPixels({framebuffer: framebuffer});
+            framebuffer.destroy();
+            const toHeight = (hi, lo) =>
+                (hi * 256 + lo) / 65535 * (CAPTURE_MAX_HEIGHT - CAPTURE_MIN_HEIGHT) + CAPTURE_MIN_HEIGHT;
+            min = toHeight(bytes[0], bytes[1]);
+            max = toHeight(bytes[2], bytes[3]);
+        } finally {
+            blockTexture.destroy();
+            resultTexture.destroy();
+        }
+        // 没有有效地形数据时回退到固定范围
+        if (!(min < max)) {
+            min = 0;
+            max = 1000;
+        }
+        return {min, max};
+    }
+
+    // 按地形高程拟合盒体：盒底在最低高程之下，盒顶留出水头空间
+    _fitHeightRange({min, max}) {
+        const bottom = Math.floor(min) - 1;
+        const top = Math.ceil(max) + Math.max(10, (max - min) * 0.1);
+        this.config.heightRange = {min: bottom, max: top};
+        this.config.dimensions.z = top - bottom;
     }
 
     // 执行深度预渲染
@@ -157,7 +238,7 @@ export class FluidRenderer {
         this.debugEntity = this.viewer.entities.add({
             position: Cesium.Cartesian3.fromDegrees(
                 ...this.config.lonLat,
-                this.config.dimensions.z / 2
+                this.config.heightRange.min + this.config.dimensions.z / 2
             ),
             box: {
                 dimensions: this.config.dimensions,
@@ -166,83 +247,146 @@ export class FluidRenderer {
                 outlineColor: Cesium.Color.WHITE
             }
         });
+        this.setShowBox(this.params.showBox);
+    }
+
+    // 显示/隐藏范围框
+    setShowBox(show) {
+        if (this.debugEntity) this.debugEntity.show = show;
+    }
+
+    // 地形起伏（最高减最低，米），水深滑块的范围按它设置
+    get relief() {
+        return this.config.heightRange.max - this.config.heightRange.min;
+    }
+
+    // 重置模拟：下一步重新按当前水深初始化
+    reset() {
+        this._simFrame = -1;
+    }
+
+    // 设置水深（最低处的深度，米）并立即按新水位重新填充
+    setWaterDepth(depth) {
+        this.params.waterDepth = Math.max(depth, 0);
+        this.reset();
+    }
+
+    // 设置点状水源，uv 为范围框内的归一化坐标（u 向东，v 向南）
+    setSource(u, v) {
+        this._source = {
+            u: Cesium.Math.clamp(u, 0, 1),
+            v: Cesium.Math.clamp(v, 0, 1)
+        };
+        const position = this._sourceToWorld(this._source.u, this._source.v);
+        if (this.sourceEntity) {
+            this.sourceEntity.position = position;
+        } else {
+            this.sourceEntity = this.viewer.entities.add({
+                position: position,
+                point: {
+                    pixelSize: 10,
+                    color: Cesium.Color.YELLOW,
+                    outlineColor: Cesium.Color.BLACK,
+                    outlineWidth: 2,
+                    disableDepthTestDistance: Number.POSITIVE_INFINITY
+                }
+            });
+        }
+    }
+
+    // 清除水源
+    clearSource() {
+        this._source = undefined;
+        if (this.sourceEntity) {
+            this.viewer.entities.remove(this.sourceEntity);
+            this.sourceEntity = undefined;
+        }
+    }
+
+    // 水源 uv 对应的世界坐标，放在盒顶之上便于看到
+    _sourceToWorld(u, v) {
+        const enuMatrix = Cesium.Transforms.eastNorthUpToFixedFrame(
+            Cesium.Cartesian3.fromDegrees(...this.config.lonLat, 0)
+        );
+        return Cesium.Matrix4.multiplyByPoint(
+            enuMatrix,
+            new Cesium.Cartesian3(
+                (u - 0.5) * this.config.extent,
+                (0.5 - v) * this.config.extent,
+                this.config.heightRange.min + this.config.dimensions.z
+            ),
+            new Cesium.Cartesian3()
+        );
     }
 
     // 设置渲染管线
     _setupRenderPipeline() {
-        this._createComputePasses();
+        this._createSimulationPass();
         this._createMainRenderPass();
         this._startRenderLoop();
     }
 
-    // 创建计算通道
-    _createComputePasses() {
-        const commonUniforms = {
-            iTime: () => this._time,
-            iFrame: () => this._frameCount,
-            resolution: () => this.config.resolution,
-            waterSize: () => this.config.waterSize,
-            fluidParam: () => this.config.fluidParams,
-            customParam: () => this.config.customParams,
-            minHeight: () => this.config.heightRange.min,
-            maxHeight: () => this.config.heightRange.max,
-            heightMap: () => this._heightMap,
-        };
-
-        this.computePasses = [
-            this._createComputePass('A', {
-                uniforms: {
-                    ...commonUniforms,
-                    iChannel0: () => this.textures.C,
-                    iChannel1: () => this.textures.D
-                },
-                shaderSource: BufferA
-            }),
-            this._createComputePass('B', {
-                uniforms: {
-                    ...commonUniforms,
-                    iChannel0: () => this.textures.A,
-                    iChannel1: () => this.textures.D
-                },
-                shaderSource: BufferB
-            }),
-            this._createComputePass('C', {
-                uniforms: {
-                    ...commonUniforms,
-                    iChannel0: () => this.textures.A,
-                    iChannel1: () => this.textures.B
-                },
-                shaderSource: BufferC
-            }),
-            this._createComputePass('D', {
-                uniforms: {
-                    ...commonUniforms,
-                    iChannel0: () => this.textures.C,
-                    iChannel1: () => this.textures.B
-                },
-                shaderSource: BufferD
-            })
-        ];
+    // 每帧执行的模拟步数
+    _stepsPerFrame() {
+        return this.params.paused ? 0 : Math.round(this.params.simSpeed);
     }
 
-    // 计算通道工厂方法
-    _createComputePass(outputTextureName, { uniforms, shaderSource }) {
-        return new CustomPrimitive({
-            commandType: 'Compute',
-            uniformMap: uniforms,
-            fragmentShaderSource: new Cesium.ShaderSource({
-                sources: [Command, shaderSource]
-            }),
-            geometry: RenderUtil.getFullscreenQuad(),
-            outputTexture: this.textures[outputTextureName],
-            preExecute: (cmd) => cmd.commandToExecute.outputTexture = this.textures[outputTextureName]
-        });
+    // 模拟通道的公共Uniform
+    _getSimUniforms() {
+        const params = this.params;
+        const config = this.config;
+        const scratchFluid = new Cesium.Cartesian4();
+        const scratchSim = new Cesium.Cartesian4();
+        const scratchSource = new Cesium.Cartesian4();
+        return {
+            iFrame: () => this._simFrame,
+            fluidParam: () => Cesium.Cartesian4.fromElements(
+                params.flowDamping, params.flowStrength, 0.0001, 0, scratchFluid),
+            // x 水深（盒底到水面的高度）、y 降雨、z 蒸发（后两者为半步增量），均归一化到盒高
+            simParam: () => {
+                const z = config.dimensions.z;
+                return Cesium.Cartesian4.fromElements(
+                    params.waterDepth / z, params.rain / z * 0.5, params.evaporation / z * 0.5, 0, scratchSim);
+            },
+            // xy 水源uv、z 半径、w 流量（半步增量），均归一化
+            sourceParam: () => {
+                const source = this._source;
+                return Cesium.Cartesian4.fromElements(
+                    source ? source.u : 0,
+                    source ? source.v : 0,
+                    params.sourceRadius / config.extent,
+                    source ? params.sourceRate / config.dimensions.z * 0.5 : 0,
+                    scratchSource);
+            },
+            minHeight: () => config.heightRange.min,
+            maxHeight: () => config.heightRange.max,
+            heightMap: () => this._heightMap,
+        };
+    }
+
+    // 创建模拟通道
+    _createSimulationPass() {
+        const textures = this.textures;
+        this.simulationPass = new SimulationPrimitive(this, [
+            {
+                output: textures.A,
+                inputs: [textures.C, textures.D],
+                shaderSource: BufferA,
+                onStepStart: () => { this._simFrame += 1; }
+            },
+            {output: textures.B, inputs: [textures.A, textures.D], shaderSource: BufferB},
+            {output: textures.C, inputs: [textures.A, textures.B], shaderSource: BufferC},
+            {output: textures.D, inputs: [textures.C, textures.B], shaderSource: BufferD}
+        ]);
     }
 
     // 创建主渲染通道
     _createMainRenderPass() {
 
-        const modelMatrix = generateModelMatrix([...this.config.lonLat, this.config.dimensions.z / 2], [90, 0, 0], [this.config.dimensions.x, this.config.dimensions.z, this.config.dimensions.y])
+        const modelMatrix = generateModelMatrix(
+            [...this.config.lonLat, this.config.heightRange.min + this.config.dimensions.z / 2],
+            [90, 0, 0],
+            [this.config.dimensions.x, this.config.dimensions.z, this.config.dimensions.y]);
         this.mainRenderPass = new CustomPrimitive({
             commandType: 'Draw',
             uniformMap: this._getMainRenderUniforms(),
@@ -259,27 +403,60 @@ export class FluidRenderer {
 
     // 获取主渲染Uniform
     _getMainRenderUniforms() {
+        const params = this.params;
+        const config = this.config;
+        const scratchColor = new Cesium.Color();
+        // 场景为 HDR 时颜色缓冲为线性空间，面板颜色需先转线性
+        const colorUniform = (hex) => {
+            const scratch = new Cesium.Cartesian3();
+            return () => {
+                const color = colorToLinear(hex(), scratchColor, this.viewer.scene.highDynamicRange);
+                return Cesium.Cartesian3.fromElements(color.red, color.green, color.blue, scratch);
+            };
+        };
+        const pack4 = (values) => {
+            const scratch = new Cesium.Cartesian4();
+            return () => Cesium.Cartesian4.fromElements(...values(), scratch);
+        };
         return {
             iTime: () => this._time,
-            iFrame: () => this._frameCount,
-            iResolution: () => this.config.resolution,
+            iResolution: () => config.resolution,
             iChannel0: () => this.textures.C,
-            heightMap: () => this._heightMap,
-            customParam: () => this.config.customParams,
-            colorTexture: () => this.viewer.scene.view.globeDepth.colorFramebufferManager._colorTextures[0]
+            // 取该 uniform 时帧缓冲已绑定且场景已绘制完。MSAA 下颜色纹理只是上一帧的 resolve 结果(含水体，
+            // 采样它会形成反馈把地形逐帧"吃掉")，所以先把当前帧不含水体的场景色 resolve 进去再采样
+            colorTexture: () => {
+                const scene = this.viewer.scene;
+                const manager = scene.view.globeDepth.colorFramebufferManager;
+                const passes = scene.frameState.passes;
+                if (scene.msaaSamples > 1 && !passes.pick && !passes.depth) {
+                    manager.prepareTextures(scene.context, false);
+                    // blit 会解绑绘制帧缓冲，需重新绑回 MSAA 渲染帧缓冲
+                    manager.framebuffer._bind();
+                }
+                return manager.getColorTexture();
+            },
+            u_heightScale: () => config.dimensions.z,
+            u_lengthScale: () => config.extent,
+            u_water: pack4(() => [params.turbidity, params.foam, params.foamWidth, params.refraction]),
+            u_waterColor: colorUniform(() => params.waterColor),
+            u_wave: pack4(() => [params.waveStrength, params.waveScale, params.waveSpeed,
+                Cesium.Math.toRadians(params.waveDir)]),
+            u_skyColor: colorUniform(() => params.skyColor),
+            u_horizonColor: colorUniform(() => params.horizonColor),
+            u_sunColor: colorUniform(() => params.sunColor),
+            u_reflect: pack4(() => [params.reflectivity, params.specIntensity, params.specShininess, 0]),
         };
     }
 
     // 启动渲染循环
     _startRenderLoop() {
-        this.postRenderHandler = this.viewer.scene.postRender.addEventListener(() => {
+        this.removePostRender = this.viewer.scene.postRender.addEventListener(() => {
             if (!this._isActive) return;
 
-            this._time = performance.now() / 1000;
-            this._frameCount += this.config.timeStep;
+            this._time = (performance.now() - this._startTime) / 1000;
         });
 
-        this.computePasses.forEach(p => this.viewer.scene.primitives.add(p));
+        this.viewer.scene.primitives.add(this.simulationPass);
         this.viewer.scene.primitives.add(this.mainRenderPass);
     }
 
@@ -299,14 +476,14 @@ export class FluidRenderer {
         const center = Cesium.Cartesian3.fromDegrees(lon, lat, 0);
         const enuMatrix = Cesium.Transforms.eastNorthUpToFixedFrame(center);
 
-        // 配置视锥体
+        // 配置视锥体，覆盖范围需容纳全球地形
         const frustum = camera.frustum;
         frustum.near = 0.01;
-        frustum.far = this.config.dimensions.z * 2;
-        frustum.left = -this.config.dimensions.x / 2;
-        frustum.right = this.config.dimensions.x / 2;
-        frustum.bottom = -this.config.dimensions.y / 2;
-        frustum.top = this.config.dimensions.y / 2;
+        frustum.far = CAPTURE_MAX_HEIGHT - CAPTURE_MIN_HEIGHT;
+        frustum.left = -this.config.extent / 2;
+        frustum.right = this.config.extent / 2;
+        frustum.bottom = -this.config.extent / 2;
+        frustum.top = this.config.extent / 2;
 
         // 计算相机方位
         const dir = Cesium.Matrix4.getColumn(enuMatrix, 2, new Cesium.Cartesian3());
@@ -314,8 +491,8 @@ export class FluidRenderer {
         const up = Cesium.Matrix4.getColumn(enuMatrix, 1, new Cesium.Cartesian3());
         const right = Cesium.Matrix4.getColumn(enuMatrix, 0, new Cesium.Cartesian3());
 
-        // 定位相机位置
-        const offset = Cesium.Cartesian3.multiplyByScalar(dir, -frustum.far, new Cesium.Cartesian3());
+        // 定位相机位置：从最高高程处垂直向下看
+        const offset = Cesium.Cartesian3.multiplyByScalar(dir, -CAPTURE_MAX_HEIGHT, new Cesium.Cartesian3());
         camera.position = Cesium.Cartesian3.add(center, offset, new Cesium.Cartesian3());
         camera.direction = dir;
         camera.up = up;
@@ -326,14 +503,16 @@ export class FluidRenderer {
 
     // 销毁资源
     destroy() {
+        if (!this._isActive) return;
         this._isActive = false;
-        this.viewer.scene.postRender.removeEventListener(this.postRenderHandler);
-
-        [this.mainRenderPass, ...this.computePasses].forEach(p =>
+        this.removePostRender?.();
+        [this.mainRenderPass, this.simulationPass].forEach(p =>
             this.viewer.scene.primitives.remove(p)
         );
 
         this.viewer.entities.remove(this.debugEntity);
+        this.debugEntity = undefined;
+        this.clearSource();
 
         Object.values(this.textures).forEach(tex => tex.destroy());
         this._heightMap.destroy();
@@ -386,31 +565,26 @@ export class FluidRenderer {
 
     /* 高度图着色器处理 */
     _processHeightMapShaders() {
-        // 计算逆ENU矩阵
-        const enuMatrix = Cesium.Transforms.eastNorthUpToFixedFrame(
-            Cesium.Cartesian3.fromDegrees(...this.config.lonLat, 0)
-        );
-        const localMat4 = Cesium.Matrix4.inverse(enuMatrix, new Cesium.Matrix4());
-
-        // 计算合成矩阵
-        this._inverseEnuMatrix = Cesium.Matrix4.multiply(
-            localMat4,
-            this.viewer.scene.frameState.context.uniformState.model, // 当前模型矩阵
+        // 计算逆ENU矩阵，地形图元的模型矩阵为单位阵，逆ENU直接把世界坐标转到本地东北天坐标
+        this._inverseEnuMatrix = Cesium.Matrix4.inverse(
+            Cesium.Transforms.eastNorthUpToFixedFrame(
+                Cesium.Cartesian3.fromDegrees(...this.config.lonLat, 0)
+            ),
             new Cesium.Matrix4()
         );
+
         const frameState = this.viewer.scene.frameState;
         const commands = this._getDepthRenderCommands();
-        console.log(commands);
+        // 地形命令是池化复用的，相机高度变化后同一条命令可能换成另一种着色器变体，
+        // 所以每次都按当前的基础程序派生（着色器缓存按基础程序去重），并在采集后还原
+        this._swappedPrograms = commands.map(command => [command, command.shaderProgram]);
         commands.forEach(command => {
             command.uniformMap.u_inverseEnuMatrix = () => this._inverseEnuMatrix;
-            if (!command.heightMap_ShaderProgram) {
-                command.heightMap_ShaderProgram = this._getDerivedShaderProgram(
-                    frameState.context,
-                    command.shaderProgram,
-                    'Height_Map'
-                );
-            }
-            command.shaderProgram = command.heightMap_ShaderProgram;
+            command.shaderProgram = this._getDerivedShaderProgram(
+                frameState.context,
+                command.shaderProgram,
+                'Height_Map'
+            );
         });
     }
 
@@ -544,7 +718,6 @@ const int octaves = 7;
 // const float attenuation = 0.995;
 // const float strenght = 0.25;
 // const float minTotalFlow = 0.0001;
-const float initialWaterLevel = 0.03;
 uniform vec4 fluidParam;
 uniform vec4 customParam;
 uniform float waterSize;
@@ -621,9 +794,8 @@ uniform sampler2D iChannel1;
 uniform sampler2D heightMap;
 uniform float     iTime;
 uniform int     iFrame;
-uniform vec2     center;
-uniform float   playTime;
-uniform vec2    resolution;
+uniform vec4     simParam;     // x 水深, y 降雨, z 蒸发(半步增量), 均归一化到盒高
+uniform vec4     sourceParam;  // xy 水源uv, z 半径, w 流量(半步增量), 均归一化
 uniform float     minHeight;
 uniform float     maxHeight;
 float boxNoise( in vec2 p, in float z )
@@ -669,15 +841,14 @@ void main( )
            
     // Terrain
     vec2 uv = gl_FragCoord.xy / float(textureSize);
-    float t = iTime / transitionTime;
-    // float terrainElevation = mix(Terrain(uv * 4.0, floor(t), octaves), Terrain(uv * 4.0, floor(t) + 1.0, octaves), smoothstep(1.0 - transitionPercent, 1.0, fract(t))) * 0.5;
 
     float terrainElevation = texture(heightMap, uv).r;
-    terrainElevation = (terrainElevation - (minHeight)) / (maxHeight - (minHeight));
+    terrainElevation = clamp((terrainElevation - minHeight) / (maxHeight - minHeight), 0.0, 1.0);
 
     // Water
-    // 默认全局水深，可自定义水源点
-    float waterDept = initialWaterLevel;
+    // 步号为 0 时按水位初始化：水面高程 = 盒底 + 水深，低于水面的格子水深 = 水位 - 地形，其余为 0；
+    // 之后由上一步水深与流入流出更新，并叠加降雨、蒸发与水源
+    float waterDept = max(simParam.x - terrainElevation, 0.0);
     if(iFrame != 0)
     {
         ivec2 p = ivec2(gl_FragCoord.xy);
@@ -690,6 +861,9 @@ void main( )
         totalInFlow += readOutFlow(p  + ivec2(-1,  0)).x;
         totalInFlow += readOutFlow(p  + ivec2( 0, -1)).y;
         waterDept = height.y - totalOutFlow + totalInFlow;
+        waterDept += simParam.y - simParam.z;
+        waterDept += sourceParam.w * (1.0 - smoothstep(0.0, sourceParam.z, length(uv - sourceParam.xy)));
+        waterDept = max(waterDept, 0.0);
     }
     out_FragColor = vec4(terrainElevation, waterDept, 0, 1);
 }
@@ -762,10 +936,12 @@ uniform sampler2D iChannel0;
 uniform sampler2D iChannel1;
 uniform float     iTime;
 uniform int     iFrame;
+uniform vec4     simParam;     // x 水深, y 降雨, z 蒸发(半步增量), 均归一化到盒高
+uniform vec4     sourceParam;  // xy 水源uv, z 半径, w 流量(半步增量), 均归一化
 vec2 readHeight(ivec2 p)
 {
-	p = clamp(p, ivec2(0), ivec2(textureSize - 1));
-	return texelFetch(iChannel0, p, 0).xy;
+    p = clamp(p, ivec2(0), ivec2(textureSize - 1));
+    return texelFetch(iChannel0, p, 0).xy;
 } 
 
 vec4 readOutFlow(ivec2 p)
@@ -791,7 +967,15 @@ void main( )
     totalInFlow += readOutFlow(p  + ivec2( 0,  1)).w;
     totalInFlow += readOutFlow(p  + ivec2(-1,  0)).x;
     totalInFlow += readOutFlow(p  + ivec2( 0, -1)).y;
+    vec2 uv = gl_FragCoord.xy / float(textureSize);
     float waterDept = height.y - totalOutFlow + totalInFlow;
+    // 步号为 0 时只做初始化，否则叠加降雨、蒸发与水源
+    if(iFrame != 0)
+    {
+        waterDept += simParam.y - simParam.z;
+        waterDept += sourceParam.w * (1.0 - smoothstep(0.0, sourceParam.z, length(uv - sourceParam.xy)));
+        waterDept = max(waterDept, 0.0);
+    }
 
     out_FragColor = vec4(height.x, waterDept, 0, 1);
 }
@@ -850,32 +1034,40 @@ void main( )
     out_FragColor = nOutFlow;
 }
 `;
-// 默认体渲染，水体效果和地形部分有待完善
+// 水体渲染：盒体内光线步进求水面，按水深做吸收/散射，叠加波纹法线、天空反射、太阳高光与岸线泡沫
 const renderShaderSource = `
 // Created by David Gallardo - xjorma/2021
 // License Creative Commons Attribution-NonCommercial-ShareAlike 3.0
-#define AA
-#define GAMMA 1
-uniform sampler2D iChannel0;
-uniform sampler2D heightMap;
-uniform sampler2D colorTexture;
+uniform sampler2D iChannel0;     // 模拟结果 (地形, 水面高程)，归一化
+uniform sampler2D colorTexture;  // 场景颜色，MSAA 时为上一帧 resolve 结果
 uniform vec2     iResolution;
 uniform float     iTime;
-uniform int     iFrame;
+uniform float     u_heightScale;   // 归一化高度 1 对应的米
+uniform float     u_lengthScale;   // 归一化水平长度 1 对应的米
+uniform vec4     u_water;          // 浑浊度, 泡沫强度, 泡沫宽度(m), 折射扭曲
+uniform vec3     u_waterColor;     // 水体颜色(线性)
+uniform vec4     u_wave;           // 波纹强度, 波纹尺度(m), 流动速度, 风向(rad)
+uniform vec3     u_skyColor;       // 天空颜色(线性)
+uniform vec3     u_horizonColor;   // 地平线颜色(线性)
+uniform vec3     u_sunColor;       // 太阳颜色(线性)
+uniform vec4     u_reflect;        // 反射强度, 高光强度, 高光锐度
 in vec3 vo;
 in vec3 vd;
 in vec2 v_st;
-const vec3 light = vec3(0.,4.,2.);
 const vec3 boxSize = vec3(0.5);
+const vec3 foamColor = vec3(0.85, 0.90, 0.90);
+const float minDepth = 0.02;   // 小于此水深(米)视为无水
+
+// (地形, 水面) 高程，单位为盒高
 vec2 getHeight(in vec3 p)
 {
     p = (p + 1.0) - 0.5;
     vec2 p2 = p.xz * vec2(float(textureSize)) / iResolution.xy;
     p2 = min(p2, vec2(float(textureSize) - 0.5) / iResolution.xy);
-    vec2 h = texture(iChannel0, p2 ).xy; // * 1.33333
+    vec2 h = texture(iChannel0, p2).xy;
     h.y += h.x;
-	return h - boxSize.z;
-} 
+    return h - boxSize.z;
+}
 
 vec3 getNormal(in vec3 p, int comp)
 {
@@ -886,136 +1078,172 @@ vec3 getNormal(in vec3 p, int comp)
     return normalize(cross(vec3(0, hTop - hMid, d), vec3(d, hRight - hMid, 0)));
 }
 
-vec3 terrainColor(in vec3 p, in vec3 n, out float spec)
+// value noise 及其解析导数 by IQ https://iquilezles.org/articles/morenoise
+vec3 noised(in vec2 p)
 {
-    // spec = 0.1;
-    // vec3 c = vec3(0.21, 0.50, 0.07);
-    // float cliff = smoothstep(0.8, 0.3, n.y);
-    // c = mix(c, vec3(0.25), cliff);
-    // spec = mix(spec, 0.3, cliff);
-    // float snow = smoothstep(0.05, 0.25, p.y) * smoothstep(0.5, 0.7, n.y);
-    // c = mix(c, vec3(0.95, 0.95, 0.85), snow);
-    // spec = mix(spec, 0.4, snow);
-    // vec3 t = texture(iChannel1, p.xz * 5.0).xyz;
-    // return mix(c, c * t, 0.75);
-    return texture(heightMap, p.xz).yzw;
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    return vec3(a + k1 * u.x + k2 * u.y + k3 * u.x * u.y,
+                du.x * (k1 + k3 * u.y),
+                du.y * (k2 + k3 * u.x));
 }
 
-vec3 undergroundColor(float d)
+// 两层沿风向滚动的波纹坡度(米/米)，xz 为水平世界坐标(米)
+vec2 rippleSlope(in vec2 xz)
 {
-    vec3 color[4] = vec3[](vec3(0.5, 0.45, 0.5), vec3(0.40, 0.35, 0.25), vec3(0.55, 0.50, 0.4), vec3(0.45, 0.30, 0.20));
-    d *= 6.0;
-    d = min(d, 3.0 - 0.001);
-    float fr = fract(d);
-    float fl = floor(d);
-    return mix(color[int(fl)], color[int(fl) + 1], fr);
+    vec2 dir = vec2(cos(u_wave.w), sin(u_wave.w));
+    mat2 toDir = mat2(dir.x, dir.y, -dir.y, dir.x);
+    float s = max(u_wave.y, 0.001);
+    vec3 n1 = noised((toDir * xz) / s + iTime * u_wave.z * 0.8);
+    vec3 n2 = noised((toDir * xz) / (s * 0.37) - iTime * u_wave.z * 1.3);
+    // 导数相对旋转后的坐标，需转回；1/s 来自链式法则
+    return transpose(toDir) * (n1.yz / s + 0.5 * n2.yz / (s * 0.37));
 }
 
+// 把波纹坡度叠加到水面法线上，世界坡度乘 (边长/盒高) 得到模型空间坡度；
+// 一个像素覆盖的地表超过波纹尺度的 1/7 时淡出波纹，避免远处闪烁成噪点
+vec3 rippleNormal(in vec2 xz, in vec3 baseNormal, out float fade)
+{
+    float footprint = max(max(fwidth(xz.x), fwidth(xz.y)), 1e-4);
+    fade = clamp(u_wave.y / 7.0 / footprint, 0.0, 1.0);
+    vec2 slope = rippleSlope(xz) * (u_wave.x * fade * u_lengthScale / u_heightScale);
+    return normalize(vec3(baseNormal.x - slope.x, baseNormal.y, baseNormal.z - slope.y));
+}
+
+// 模型空间的水平与垂直缩放不同(边长 ≠ 盒高)，角度是失真的，
+// 需换算回世界(东、天、北)空间后再做光照：方向向量乘缩放，法线按逆转置除以缩放
+vec3 toWorldDir(in vec3 v)
+{
+    return normalize(vec3(v.x * u_lengthScale, v.y * u_heightScale, -v.z * u_lengthScale));
+}
+
+vec3 toWorldNormal(in vec3 n)
+{
+    return normalize(vec3(n.x / u_lengthScale, n.y / u_heightScale, -n.z / u_lengthScale));
+}
 
 vec3 Render(in vec3 ro, in vec3 rd)
 {
-
     vec3 n;
     vec2 ret = boxIntersection(ro, rd, boxSize, n);
-    vec2 uv = gl_FragCoord.xy / czm_viewport.zw;
-    if(ret.x > 0.0)
+    if (ret.x < 0.0)
     {
-        vec3 pi = ro + rd * ret.x;
-        // Find Terrain
-        vec3 tc;
-        vec3 tn;
-        float tt = ret.x;
-        vec2 h = getHeight(pi);
-        float spec;
-        if(pi.y < h.x)
-        {
-            tn = n;
-            tc = undergroundColor(h.x - pi.y);
-        }
-        else
-        {
-            for (int i = 0; i < 80; i++)
-            {
-                vec3 p = ro + rd * tt;
-                float h = p.y - getHeight(p).x;
-                if (h < 0.0002 || tt > ret.y)
-                    break;
-                tt += h * 0.1;
-            }
-            // tn = getNormal(ro + rd * tt, 0);
-            // tc = terrainColor(ro + rd * tt, tn, spec);
-            vec3 p =  ro + rd * tt;
-            p = (p + 1.0) - 0.5;
-            // tc = texture(heightMap, p.xz).yzw * czm_lightColor;
-            vec2 uv = gl_FragCoord.xy / czm_viewport.zw;
-            tc = texture(colorTexture, uv).rgb;
-        }
-        
-        {
-            // vec3 lightDir = czm_sunDirectionEC;
-            // tc = tc * (max( 0.0, dot(lightDir, tn)) + 0.3);
-            // spec *= pow(max(0., dot(lightDir, reflect(rd, tn))), 10.0);
-            // tc += spec;            
-        }
-        
-        if(tt > ret.y) {
-            // tc = vec3(0, 0, 0.4);
-            tc = texture(colorTexture, uv).rgb;
-        }
-        
-        // Find Water
-        float wt = ret.x;
-        h = getHeight(pi);
-        vec3 waterNormal;
-        if(pi.y < h.y)
-        {
-            waterNormal = n;
-        }
-        else
-        {
-            for (int i = 0; i < 80; i++)
-            {
-                vec3 p = ro + rd * wt;
-                float h = p.y - getHeight(p).y;
-                if (h < 0.0002 || wt > min(tt, ret.y))
-                    break;
-                wt += h * 0.1;
-            }
-            waterNormal = getNormal(ro + rd * wt, 1);
-        }
-        
-        if(wt < ret.y)
-        {
-            float dist = (min(tt, ret.y) - wt);
-            vec3 p = waterNormal;
-            vec3 lightDir = normalize(light - (ro + rd * tt));
-            vec3 color = vec3(0.,0.,0.4);
-            tc = applyFog( tc, color, dist * customParam.x);
-            float spec = pow(max(0., dot(lightDir, reflect(rd, waterNormal))),customParam.y);
-            tc += customParam.z * spec * smoothstep(0.0, 0.1, dist);
-        }else{
-            discard;
-        }
-        return tc;
+        // 未命中盒体
+        if (ret.y < 0.0) discard;
+        // 相机在盒体内，从相机处开始步进
+        ret.x = 0.0;
     }
-    discard;
-}
+    vec3 pi = ro + rd * ret.x;
+    bool fromTop = n.y > 0.5;
 
+    // 找地形：按垂直间隙和视线俯角估算步长
+    float tt = ret.x;
+    if (pi.y >= getHeight(pi).x)
+    {
+        for (int i = 0; i < 80; i++)
+        {
+            vec3 p = ro + rd * tt;
+            float h = p.y - getHeight(p).x;
+            if (h < 0.0002 || tt > ret.y) break;
+            tt += h * 0.9 / max(-rd.y, 0.2);
+        }
+    }
 
-vec3 vignette(vec3 color, vec2 q, float v)
-{
-    color *= 0.3 + 0.8 * pow(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y), v);
-    return color;
+    // 找水面
+    float wt = ret.x;
+    vec3 waterNormal;
+    vec2 hs = getHeight(pi);
+    if (pi.y < hs.y)
+    {
+        // 入射点已在水面以下：侧面入射不绘制，水面高于盒顶时以顶面作为水面
+        if (!fromTop) discard;
+        waterNormal = vec3(0.0, 1.0, 0.0);
+    }
+    else
+    {
+        for (int i = 0; i < 80; i++)
+        {
+            vec3 p = ro + rd * wt;
+            float h = p.y - getHeight(p).y;
+            if (h < 0.0002 || wt > min(tt, ret.y)) break;
+            wt += h * 0.9 / max(-rd.y, 0.2);
+        }
+        if (wt > ret.y) discard;
+        waterNormal = getNormal(ro + rd * wt, 1);
+    }
+
+    vec3 pHit = ro + rd * wt;
+    vec2 sim = getHeight(pHit);
+    float depthM = (sim.y - sim.x) * u_heightScale;       // 该处水深(米)
+    float pathM = (min(tt, ret.y) - wt) * u_heightScale;   // 视线在水中的行程(米)
+    // 地形先于水面被命中或水深过小：无水，显示地形
+    if (pathM <= 0.0 || depthM < minDepth) discard;
+
+    vec2 xzM = pHit.xz * u_lengthScale;
+    float detailFade;
+    vec3 N = toWorldNormal(rippleNormal(xzM, waterNormal, detailFade));
+    vec3 V = toWorldDir(-rd);
+    float NdotV = clamp(dot(N, V), 0.0, 1.0);
+
+    // 折射：按法线偏移屏幕uv取场景色，再按水中行程做吸收与散射
+    vec2 suv = gl_FragCoord.xy / czm_viewport.zw;
+    vec2 ruv = suv + N.xz * u_water.w * clamp(pathM / 5.0, 0.0, 1.0);
+    vec3 scene = texture(colorTexture, clamp(ruv, vec2(0.001), vec2(0.999))).rgb;
+    vec3 absorb = pow(vec3(1.0) - u_waterColor, vec3(8.0)) * u_water.x;   // 红光先被吸收
+    vec3 scatter = vec3(0.25) * u_water.x;
+    vec3 transmit = exp(-(absorb + scatter) * pathM);
+    vec3 color = scene * transmit + u_waterColor * (1.0 - transmit);
+
+    // 菲涅耳与天空反射
+    vec3 R = reflect(-V, N);
+    float fresnel = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
+    vec3 sky = mix(u_horizonColor, u_skyColor, pow(clamp(R.y, 0.0, 1.0), 0.5));
+    color = mix(color, sky, clamp(fresnel * u_reflect.x, 0.0, 1.0));
+
+    // 太阳高光：波纹在像素尺度以下时淡出，避免闪成噪点；另加沿太阳镜像方向的一条窄耀斑带
+    vec3 L = toWorldDir((czm_inverseModelView * vec4(czm_sunDirectionEC, 0.0)).xyz);
+    vec3 H = normalize(L + V);
+    float spec = pow(max(dot(N, H), 0.0), u_reflect.z) * (u_reflect.z + 8.0) / 25.0 * detailFade;
+    float sunPath = dot(R, L);
+    float glow = pow(max(sunPath, 0.0), 256.0) * 1.5 + pow(max(sunPath, 0.0), 32.0) * 0.15;
+    color += u_sunColor * u_reflect.y * (spec + glow);
+
+    // 岸线泡沫：水浅且附近(±3格)有明显更深的水体时才算水边，按噪声混入泡沫白；坡面薄水膜不算
+    float shore = 1.0 - smoothstep(0.0, max(u_water.z, 0.01), depthM);
+    float foam = u_water.y * shore;
+    if (foam > 0.0)
+    {
+        float r = 3.0 / float(textureSize);
+        float nearDepth = 0.0;
+        vec2 s;
+        s = getHeight(pHit + vec3(r, 0.0, 0.0)); nearDepth = max(nearDepth, s.y - s.x);
+        s = getHeight(pHit - vec3(r, 0.0, 0.0)); nearDepth = max(nearDepth, s.y - s.x);
+        s = getHeight(pHit + vec3(0.0, 0.0, r)); nearDepth = max(nearDepth, s.y - s.x);
+        s = getHeight(pHit - vec3(0.0, 0.0, r)); nearDepth = max(nearDepth, s.y - s.x);
+        foam *= smoothstep(2.0, 4.0, nearDepth * u_heightScale / max(depthM, 0.05));
+        float foamNoise = noised(xzM / max(u_wave.y * 8.0, 4.0) + iTime * u_wave.z * 0.3).x;
+        foam *= mix(0.5, 0.55 + 0.9 * foamNoise, detailFade);
+    }
+    color = mix(color, foamColor, clamp(foam, 0.0, 1.0));
+
+    // 厘米级的薄水膜几乎不可见(只是湿地面)，按水深过渡为成片水体
+    float body = smoothstep(0.02, 0.3, depthM);
+    return mix(scene, color, body);
 }
 
 
 void main()
 {
-	vec3 tot = vec3(0.0);
-    vec3 rayDir = normalize(vd);
-    vec3 col = Render(vo, rayDir);
-    tot += col;
-	out_FragColor = vec4( tot, 1.0 );
+    out_FragColor = vec4(Render(vo, normalize(vd)), 1.0);
 }
 `;
 /**
@@ -1037,8 +1265,6 @@ class CustomPrimitive {
         this.rawRenderState = options.rawRenderState;
         this.framebuffer = options.framebuffer;
         this.isPostRender = options.isPostRender;
-
-        this.outputTexture = options.outputTexture;
 
         this.autoClear = Cesium.defaultValue(options.autoClear, false);
         this.preExecute = options.preExecute;
@@ -1085,15 +1311,6 @@ class CustomPrimitive {
                     framebuffer: this.framebuffer,
                     renderState: renderState,
                     pass: Cesium.Pass.OPAQUE
-                });
-            }
-            case 'Compute': {
-                return new Cesium.ComputeCommand({
-                    owner: this,
-                    fragmentShaderSource: this.fragmentShaderSource,
-                    uniformMap: this.uniformMap,
-                    outputTexture: this.outputTexture,
-                    persists: true
                 });
             }
         }
@@ -1143,6 +1360,55 @@ class CustomPrimitive {
 }
 
 /**
+ * @description 模拟通道：按模拟速度把 A→B→C→D 四个计算命令依次提交，每帧可执行多步
+ */
+class SimulationPrimitive {
+    constructor(owner, passes) {
+        this.owner = owner;
+        this.show = true;
+        this.passes = passes;
+        this.commands = undefined;
+    }
+
+    update(frameState) {
+        if (!this.show) {
+            return;
+        }
+
+        if (!Cesium.defined(this.commands)) {
+            const simUniforms = this.owner._getSimUniforms();
+            this.commands = this.passes.map(pass => new Cesium.ComputeCommand({
+                owner: this,
+                fragmentShaderSource: new Cesium.ShaderSource({
+                    sources: [Command, pass.shaderSource]
+                }),
+                uniformMap: {
+                    ...simUniforms,
+                    iChannel0: () => pass.inputs[0],
+                    iChannel1: () => pass.inputs[1]
+                },
+                outputTexture: pass.output,
+                preExecute: pass.onStepStart,
+                persists: true
+            }));
+        }
+
+        const steps = this.owner._stepsPerFrame();
+        for (let i = 0; i < steps; i++) {
+            this.commands.forEach(command => frameState.commandList.push(command));
+        }
+    }
+
+    isDestroyed() {
+        return false;
+    }
+
+    destroy() {
+        return Cesium.destroyObject(this);
+    }
+}
+
+/**
  * @description 渲染工具类
  */
 class RenderUtil {
@@ -1153,39 +1419,6 @@ class RenderUtil {
         request.open('GET', filePath, false);
         request.send();
         return request.responseText;
-    }
-
-    static getFullscreenQuad() {
-        let fullscreenQuad = new Cesium.Geometry({
-            attributes: new Cesium.GeometryAttributes({
-                position: new Cesium.GeometryAttribute({
-                    componentDatatype: Cesium.ComponentDatatype.FLOAT,
-                    componentsPerAttribute: 3,
-                    //  v3----v2
-                    //  |     |
-                    //  |     |
-                    //  v0----v1
-                    values: new Float32Array([
-                        -1, -1, 0, // v0
-                        1, -1, 0, // v1
-                        1, 1, 0, // v2
-                        -1, 1, 0, // v3
-                    ])
-                }),
-                st: new Cesium.GeometryAttribute({
-                    componentDatatype: Cesium.ComponentDatatype.FLOAT,
-                    componentsPerAttribute: 2,
-                    values: new Float32Array([
-                        0, 0,
-                        1, 0,
-                        1, 1,
-                        0, 1,
-                    ])
-                })
-            }),
-            indices: new Uint32Array([3, 2, 0, 0, 2, 1])
-        });
-        return fullscreenQuad;
     }
 
     static createTexture(options) {
@@ -1199,6 +1432,20 @@ class RenderUtil {
 
         let texture = new Cesium.Texture(options);
         return texture;
+    }
+
+    // 用全屏四边形把 fragmentShaderSource 的结果画到 outputTexture
+    static runFullscreenPass(context, fragmentShaderSource, outputTexture, uniformMap) {
+        const framebuffer = this.createFramebuffer(context, outputTexture);
+        context.createViewportQuadCommand(fragmentShaderSource, {
+            uniformMap: uniformMap,
+            owner: this,
+            framebuffer: framebuffer,
+            renderState: Cesium.RenderState.fromCache({
+                viewport: new Cesium.BoundingRectangle(0, 0, outputTexture.width, outputTexture.height)
+            })
+        }).execute(context);
+        framebuffer.destroy();
     }
 
     static createDepthFramebuffer(context, width, height) {
@@ -1220,15 +1467,16 @@ class RenderUtil {
                 height: height,
                 format: Cesium.RenderbufferFormat.DEPTH_COMPONENT16
             }),
-            destroyAttachments: false,
         })
     }
 
+    // 仅作拷贝/绘制目标，销毁时不销毁传入的颜色纹理
     static createFramebuffer(context, colorTexture, depthTexture) {
         let framebuffer = new Cesium.Framebuffer({
             context: context,
             colorTextures: [colorTexture],
-            depthTexture: depthTexture
+            depthTexture: depthTexture,
+            destroyAttachments: false
         });
         return framebuffer;
     }

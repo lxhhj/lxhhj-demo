@@ -1,5 +1,5 @@
 import * as Cesium from "cesium";
-import type {DecodeResult} from "./lerc.worker";
+import { ChunkDecoder } from "./chunk-decoder";
 import {
     quadGeometry,
     uvToGeo,
@@ -123,9 +123,8 @@ export class TimeSeriesLayer {
     private chunkFrames = new Map<string, number[]>();
     private chunkFramesZ = new Map<string, number[]>();
     times: number[] = [];
-    private worker: Worker;
-    private taskSeq = 0;
-    private taskPending = new Map<number, (r: DecodeResult) => void>();
+    private decoder = new ChunkDecoder();
+    private destroyed = false;
     private lru = new Map<number, Float32Array>();
     private zCache = new Map<number, Float32Array>();
     private chunksDecoded = new Set<string>();
@@ -146,31 +145,36 @@ export class TimeSeriesLayer {
         this.base = `${import.meta.env.VITE_APP_GISDATA}/jz/model/${opts.dataDir}/`;
         this.variable = opts.variable;
         this.flipY = opts.flipY ?? true;
-        this.worker = new Worker(new URL("./lerc.worker.ts", import.meta.url), {type: "module"});
-        this.worker.onmessage = (e: MessageEvent<DecodeResult>) => {
-            const r = e.data;
-            const cb = this.taskPending.get(r.taskId);
-            if (cb) {
-                this.taskPending.delete(r.taskId);
-                cb(r);
-            }
-        };
     }
 
-    static async create(opts: LayerOptions): Promise<TimeSeriesLayer> {
+    static async create(opts: LayerOptions, signal?: AbortSignal): Promise<TimeSeriesLayer> {
         const layer = new TimeSeriesLayer(opts);
-        const resp = await fetch(`${layer.base}meta.json`);
-        layer.meta = (await resp.json()) as Meta;
-        layer.corners = layer.meta.corners ? layer.meta.corners : cornersFromBBox(layer.meta.bbox);
-        layer.buildFrames();
-        layer.buildZFrames();
-        // 有 Z 水位数据时水面高程直接取模型 Z, 不再采样地形; 仅无 Z 的旧工况用地形兜底 (与 particle-flow-layer 一致)
-        if (layer.framesZ.length === 0) {
-            layer.heightGrid = await getHeightGrid(layer.viewer.terrainProvider, layer.corners, layer.base);
+        const cancel = () => layer.destroy();
+        signal?.addEventListener("abort", cancel, { once: true });
+        try {
+            signal?.throwIfAborted();
+            const resp = await fetch(`${layer.base}meta.json`, { signal: layer.decoder.signal });
+            if (!resp.ok) throw new Error(`meta.json: ${resp.status}`);
+            layer.meta = (await resp.json()) as Meta;
+            layer.decoder.signal.throwIfAborted();
+            layer.corners = layer.meta.corners ? layer.meta.corners : cornersFromBBox(layer.meta.bbox);
+            layer.buildFrames();
+            layer.buildZFrames();
+            // 有 Z 水位数据时水面高程直接取模型 Z, 不再采样地形; 仅无 Z 的旧工况用地形兜底 (与 particle-flow-layer 一致)
+            if (layer.framesZ.length === 0) {
+                layer.heightGrid = await getHeightGrid(layer.viewer.terrainProvider, layer.corners, layer.base);
+            }
+            layer.decoder.signal.throwIfAborted();
+            layer.buildPrimitive(opts);
+            await layer.setTime(layer.times[0]);
+            layer.decoder.signal.throwIfAborted();
+            return layer;
+        } catch (error) {
+            layer.destroy();
+            throw error;
+        } finally {
+            signal?.removeEventListener("abort", cancel);
         }
-        layer.buildPrimitive(opts);
-        await layer.setTime(layer.times[0]);
-        return layer;
     }
 
     private buildFrames() {
@@ -322,28 +326,18 @@ export class TimeSeriesLayer {
         }
     }
 
-    private requestDecode(bytes: ArrayBuffer): Promise<DecodeResult> {
-        const taskId = ++this.taskSeq;
-        return new Promise((resolve) => {
-            this.taskPending.set(taskId, resolve);
-            this.worker.postMessage({taskId, bytes}, [bytes]);
-        });
-    }
-
     private async decodeChunk(chunkFile: string, z = false): Promise<void> {
         const decoded = z ? this.zChunksDecoded : this.chunksDecoded;
-        if (decoded.has(chunkFile)) return;
+        const indices = (z ? this.chunkFramesZ : this.chunkFrames).get(chunkFile)!;
+        if (decoded.has(chunkFile) && indices.every(idx => (z ? this.zCache : this.lru).has(idx))) return;
         const ik = (z ? "Z:" : "") + chunkFile; // inflight 键加前缀, 防显示变量与 Z 的同名 chunk 串扰
         const inflight = this.chunkInflight.get(ik);
         if (inflight) return inflight;
         const p = (async () => {
             try {
-                const resp = await fetch(`${this.base}${chunkFile}`);
-                if (!resp.ok) throw new Error(`fetch ${chunkFile} -> ${resp.status}`);
-                const bytes = await resp.arrayBuffer();
-                const d = await this.requestDecode(bytes);
-                if (!d.ok || !d.pixels) throw new Error(d.error || "decode failed");
-                const idxs = (z ? this.chunkFramesZ : this.chunkFrames).get(chunkFile)!;
+                const d = await this.decoder.decode(this.base + chunkFile);
+                this.decoder.signal.throwIfAborted();
+                if (d.pixels.length !== indices.length) throw new Error(`Incomplete chunk: ${chunkFile}`);
                 const {pixels, mask, bandMasks} = d;
                 for (let k = 0; k < pixels.length; k++) {
                     const f32 = pixels[k];
@@ -351,7 +345,7 @@ export class TimeSeriesLayer {
                     if (bm) {
                         for (let i = 0; i < f32.length; i++) if (bm[i] === 0) f32[i] = this.meta.nodata;
                     }
-                    const gidx = idxs[k];
+                    const gidx = indices[k];
                     if (gidx !== undefined) {
                         if (z) this.zSet(gidx, f32);
                         else this.lruSet(gidx, f32);
@@ -367,6 +361,7 @@ export class TimeSeriesLayer {
     }
 
     private zGet(idx: number): Float32Array | undefined {
+        if (this.variable === "Z") return this.lruGet(idx);
         const v = this.zCache.get(idx);
         if (v) {
             this.zCache.delete(idx);
@@ -385,6 +380,7 @@ export class TimeSeriesLayer {
     }
 
     private async ensureZFrame(idx: number): Promise<void> {
+        if (this.variable === "Z") return this.ensureFrame(idx);
         if (this.zCache.has(idx)) return;
         await this.decodeChunk(this.framesZ[idx].chunkFile, true);
     }
@@ -436,7 +432,7 @@ export class TimeSeriesLayer {
     }
 
     async setTime(t: number): Promise<void> {
-        if (this.times.length === 0) return;
+        if (this.destroyed || this.times.length === 0) return;
         if (t <= 600) t = 0
         const tClamped = Math.min(Math.max(t, this.times[0]), this.times[this.times.length - 1]);
         this.curT = tClamped;
@@ -447,6 +443,7 @@ export class TimeSeriesLayer {
         this.targetBlend = i === j ? 0 : span > 0 ? (tClamped - this.times[i]) / span : 0;
         const key = `${i}:${j}`;
         if (this.currentPairKey === key) {
+            if (this.loadingPairKey) { this.token++; this.loadingPairKey = null; }
             this.material!.uniforms.u_blend = this.targetBlend;
             // 同一帧对内 blend 连续变化时按阈值节流重建水面几何, 避免每 tick 重建
             if (this.zi && Math.abs(this.targetBlend - this.lastZBlend) >= Z_BLEND_EPS) this.updateZGrid();
@@ -454,7 +451,7 @@ export class TimeSeriesLayer {
         }
         if (this.loadingPairKey === key) return;
         this.loadingPairKey = key;
-        void this.ensurePair(i, j, key);
+        return this.ensurePair(i, j, key);
     }
 
     private async ensurePair(i: number, j: number, key: string): Promise<void> {
@@ -496,15 +493,18 @@ export class TimeSeriesLayer {
             this.updateZGrid();
             if (j + 1 < this.frames.length) {
                 const nextChunk = this.frames[j + 1].chunkFile;
-                if (!this.chunksDecoded.has(nextChunk)) void this.decodeChunk(nextChunk);
+                void this.decodeChunk(nextChunk).catch(() => {});
                 const gzn = this.zGidx(j + 1);
-                if (gzn !== null) {
+                if (this.variable !== "Z" && gzn !== null) {
                     const nextZ = this.framesZ[gzn].chunkFile;
-                    if (!this.zChunksDecoded.has(nextZ)) void this.decodeChunk(nextZ, true);
+                    void this.decodeChunk(nextZ, true).catch(() => {});
                 }
             }
         } catch (e) {
-            if (this.loadingPairKey === key) this.loadingPairKey = null;
+            if (token !== this.token) return;
+            this.loadingPairKey = null;
+            if (!this.currentPairKey) throw e;
+            console.warn("Water frame load failed", e);
         }
     }
 
@@ -538,13 +538,19 @@ export class TimeSeriesLayer {
     }
 
     destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        this.decoder.destroy();
         this.token++;
         if (this.primitive) this.viewer.scene.primitives.remove(this.primitive);
-        this.slot0?.destroy();
-        this.slot1?.destroy();
-        this.worker.terminate();
+        this.material?.destroy();
+        if (this.slot0 && !this.slot0.isDestroyed()) this.slot0.destroy();
+        if (this.slot1 && !this.slot1.isDestroyed()) this.slot1.destroy();
+        this.chunksDecoded.clear();
+        this.zChunksDecoded.clear();
         this.lru.clear();
         this.zCache.clear();
-        this.taskPending.clear();
+        this.chunkInflight.clear();
+        this.zi = this.zj = this.zGrid = this.heightGrid = null;
     }
 }

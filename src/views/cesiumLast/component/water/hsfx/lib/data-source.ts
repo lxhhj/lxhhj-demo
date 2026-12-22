@@ -95,7 +95,11 @@ export async function loadFlood(scene: string, signal: AbortSignal): Promise<Flo
   const times = hours.map(h => Math.round((h - hours[0]) * 3600))
   const mesh = buildMesh(new Float32Array(vertices), new Uint32Array(indices))
   const cache = new Map<string, Promise<Float32Array>>()
-  signal.addEventListener('abort', () => cache.clear(), { once: true })
+  const inFlight = new Map<string, Promise<Float32Array>>()
+  signal.addEventListener('abort', () => {
+    inFlight.clear()
+    cache.clear()
+  }, { once: true })
 
   async function frame(name: string, index: number) {
     signal.throwIfAborted()
@@ -110,18 +114,22 @@ export async function loadFlood(scene: string, signal: AbortSignal): Promise<Flo
       cache.set(key, hit)
       return hit
     }
+    const running = inFlight.get(key)
+    if (running) return running
     const pending = request(key).then(r => r.arrayBuffer()).then(buffer => {
       const count = mesh.z.length * (name === 'Vector Velocity' ? 2 : 1)
       if (buffer.byteLength !== count * 4) throw new Error(`洪水数据帧长度异常：${key}`)
       return new Float32Array(buffer)
     })
-    cache.set(key, pending)
-    if (cache.size > cacheLimit) cache.delete(cache.keys().next().value!)
+    inFlight.set(key, pending)
     try {
-      return await pending
-    } catch (error) {
-      if (cache.get(key) === pending) cache.delete(key)
-      throw error
+      const values = await pending
+      signal.throwIfAborted()
+      cache.set(key, pending)
+      if (cache.size > cacheLimit) cache.delete(cache.keys().next().value!)
+      return values
+    } finally {
+      inFlight.delete(key)
     }
   }
   return { ...mesh, times, ranges, frame }

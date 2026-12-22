@@ -16,10 +16,13 @@ export const colors = ['#ffc300', '#ff5a1f', '#ff083b', '#ff0080', '#b400c9', '#
 
 export function decode(buffer: ArrayBuffer, count: number, source: Source) {
   const stride = buffer.byteLength / (4 * frames)
+  if (!Number.isSafeInteger(count) || count <= 0 || !Number.isInteger(stride) || stride <= 0) {
+    throw new Error(`${source} BIN 长度异常：${buffer.byteLength} 字节不能匹配 ${frames} 帧正整数列与 ${count} 个要素`)
+  }
   // 当前节点服务的模型列数多于地图点数，不能用地图点数作为帧跨度。
   const legacyNodes = source === 'node' && count === 6555 && stride === 6665
-  if (!count || (stride !== count && !legacyNodes)) {
-    throw new Error(`数据长度异常：${count} 个要素，预期 ${frames} 帧，收到 ${buffer.byteLength} 字节`)
+  if (stride !== count && !legacyNodes) {
+    throw new Error(`${source} BIN 列数异常：每帧 ${stride} 列，${count} 个要素，预期 ${frames} 帧，收到 ${buffer.byteLength} 字节`)
   }
   const values = new Float32Array(buffer)
   let max = 0
@@ -52,9 +55,28 @@ export function createLoader(root: string) {
       const json = await (await request(`${key}.json`, signal)).json()
       if (!Array.isArray(json.features)) throw new Error('几何数据格式错误')
       features = json.features as Feature[]
+      validateMapping(features, key)
       cache.set(key, features)
     }
     const response = await request(`${key}/${sources[key].prefix}${metric}.bin`, signal)
     return {features, data: decode(await response.arrayBuffer(), features.length, key)}
+  }
+}
+
+// 只能核对位置映射的结构，不用属性值推算列号。空几何仍占原列。
+function validateMapping(features: Feature[], key: Source) {
+  const expected = {node: 'Point', link: 'LineString', section: 'Polygon'}[key]
+  const ids = new Set<number>()
+  if (!features.length) throw new Error(`${key} 要素为空`)
+  for (const [index, feature] of features.entries()) {
+    if (!feature || (feature.geometry !== null && feature.geometry?.type !== expected)) {
+      throw new Error(`${key} 第 ${index + 1} 列的几何类型应为 ${expected} 或 null`)
+    }
+    const id = feature.properties?.OBJECTID
+    if (id == null) continue
+    if (!Number.isSafeInteger(id) || ids.has(id)) {
+      throw new Error(`${key} 第 ${index + 1} 列 OBJECTID 无效或重复：${id}`)
+    }
+    ids.add(id)
   }
 }

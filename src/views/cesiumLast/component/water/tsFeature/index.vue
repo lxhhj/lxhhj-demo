@@ -9,7 +9,7 @@
           <template v-if="style.steps"><i v-for="color in colors" :key="color" :style="{background:color}"/></template>
         </div>
         <div class="ticks"><span>0</span><span v-if="max">{{ +max.toPrecision(5) }}</span></div>
-        <p v-if="unverified">节点按文件顺序预览，模型列与点位的对应关系待核实。</p>
+        <p v-if="unverified">节点每帧 6665 列，仅按文件顺序预览前 6555 列。请用模型列序表核对点位。</p>
         <div v-if="selected >= 0" class="ticks"><span>{{ selectedName }}</span><strong>{{ metric }}: {{ value }}</strong></div>
       </template>
     </div>
@@ -28,7 +28,8 @@ import YbPanl from '../twoWater/ybPanl.vue'
 import {colors, createLoader, frameAt, frames, hour, range, sources, start, type Series, type Source} from './lib/feature-data'
 import {FeatureLayer} from './lib/feature-layer'
 
-const viewer = usemapStore().getCesiumViewer()
+const mapStore = usemapStore()
+const viewer = mapStore.getCesiumViewer()
 const clock = useprolusionStore()
 const source = ref<Source>('node'), metric = ref('COD')
 const style = reactive({size: 6, width: 6, upright: false, shape: 1, steps: false})
@@ -118,11 +119,14 @@ watch(grid, visible => {
   if (tiles) tiles.show = visible
   viewer.scene.requestRender()
 })
+// 本模块的当前视角，右下角"全图"跳转到这里
+const locate = () => viewer.camera.setView({destination: C.Cartesian3.fromDegrees(115.994105, 29.666986, 14500)})
 onMounted(() => {
   initGui()
   document.documentElement.style.fontSize = '10px'
   clock.setYbTime({advanceMs: hour, baseIntervalMs: 990})
-  viewer.camera.setView({destination: C.Cartesian3.fromDegrees(115.994105, 29.666986, 14500)})
+  locate()
+  mapStore.setCurLocate(locate)
   handler = new C.ScreenSpaceEventHandler(viewer.canvas)
   handler.setInputAction(({position}: {position: C.Cartesian2}) => {
     if (!layer?.show) return
@@ -135,6 +139,7 @@ onMounted(() => {
   load()
 })
 onBeforeUnmount(() => {
+  mapStore.setCurLocate(null)
   gui?.destroy()
   request?.abort()
   handler?.destroy()

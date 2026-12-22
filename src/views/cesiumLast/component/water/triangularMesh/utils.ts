@@ -155,27 +155,28 @@ export function asyncTaskScheduler<
     const maxConcurrency = opts?.maxConcurrency ?? 5;
     const { invoke, onSuccess, onError } = opts;
     function wrapTask(taskDesc: Desc) {
-        let cancel: CancelFn;
-        let invokePromise: Promise<Result>;
         const key = taskDesc.key;
-        const invokeReturn = invoke(taskDesc);
-        if (invokeReturn instanceof Promise) {
-            invokePromise = invokeReturn;
-        } else {
-            invokePromise = invokeReturn.promise;
-            cancel = invokeReturn.cancel;
-        }
-        invokePromise
-            .then((res) => onSuccess(res, taskDesc))
-            .catch((e) => onError(e, taskDesc))
+        const result = invoke(taskDesc);
+        const promise = result instanceof Promise ? result : result.promise;
+        // 同一时刻取消后可以立即重新排队，旧请求不能写回或移除新任务。
+        const isCurrent = (): boolean => runningMap.get(key) === wrapped;
+        const wrapped = {
+            desc: taskDesc,
+            cancel(reason?: any) {
+                if (!isCurrent()) return;
+                runningMap.delete(key);
+                if (!(result instanceof Promise)) result.cancel(reason);
+            },
+        };
+        promise
+            .then(res => { if (isCurrent()) onSuccess(res, taskDesc); })
+            .catch(e => { if (isCurrent()) onError(e, taskDesc); })
             .finally(() => {
+                if (!isCurrent()) return;
                 runningMap.delete(key);
                 autoExcuteNext && execute();
             });
-        return {
-            cancel,
-            desc: taskDesc,
-        };
+        return wrapped;
     }
 
     function execute() {
@@ -202,12 +203,7 @@ export function asyncTaskScheduler<
     function cancelTask(key: number | string, reason: any) {
         const item = runningMap.get(key);
         if (item) {
-            if (!item.cancel) {
-                console.warn(`请求取消任务:[${key}]但未提供cancel函数`);
-            } else {
-                item.cancel(reason);
-            }
-            runningMap.delete(key);
+            item.cancel(reason);
             autoExcuteNext && execute();
         } else {
             const index = toDoQueue.findIndex((i) => i.key === key);

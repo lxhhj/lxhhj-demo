@@ -229,6 +229,18 @@ export const constantRoutes = [
                         name: 'cesium@-Water-hsfx',
                         meta: {title: 'hsfx', icon: '', affix: true},
                     },
+                    {
+                        path: 'tsRaster',
+                        component: () => import('@/views/cesiumLast/component/water/tsRaster/index.vue'),
+                        name: 'cesium@-Water-tsRaster',
+                        meta: {title: 'tsRaster', icon: '', affix: true},
+                    },
+                    {
+                        path: 'baseSurface',
+                        component: () => import('@/views/cesiumLast/component/water/baseSurface/index.vue'),
+                        name: 'cesium@-Water-baseSurface',
+                        meta: {title: '下垫面', icon: '', affix: true},
+                    },
                 ]
             },
             {

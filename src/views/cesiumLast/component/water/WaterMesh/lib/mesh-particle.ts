@@ -4,6 +4,7 @@
 //  - 粒子位置用 bbox 归一化 UV; 速度 m/s → 屏幕位移与 twoWater 粒子同语义
 //  - 粒子画布(拖尾+速度着色)上传为 Cesium Texture, 供 MeshLayer 片元着色器贴到水面几何
 import * as Cesium from "cesium";
+import {FrameTextures} from "./frame-textures";
 import type {MeshMeta} from "./mesh-data";
 
 // 粒子引擎只依赖采样网格、纹理布局和相邻帧，不要求完整的 WaterMesh 数据包。
@@ -239,8 +240,7 @@ export class MeshParticleFlow {
     private seedCount = 0;
     private lookupTex!: WebGLTexture;
     private triVertsTex!: WebGLTexture;
-    private dataTex0!: WebGLTexture;
-    private dataTex1!: WebGLTexture;
+    private textures!: FrameTextures<WebGLTexture>;
     private dataW: number;
     private dataH: number;
     private triW: number;
@@ -532,8 +532,11 @@ export class MeshParticleFlow {
         this.triVertsTex = this.mkFloatTex(this.triW, this.triH, triVerts);
         // data textures (init all sentinel)
         const initData = new Float32Array(this.dataW * this.dataH * 4).fill(-9999);
-        this.dataTex0 = this.mkFloatTex(this.dataW, this.dataH, initData);
-        this.dataTex1 = this.mkFloatTex(this.dataW, this.dataH, initData);
+        this.textures = new FrameTextures(
+            this.mkFloatTex(this.dataW, this.dataH, initData),
+            this.mkFloatTex(this.dataW, this.dataH, initData),
+            (tex, id) => this.uploadData(tex, this.frames.packed(id)),
+        );
 
         // seed texture: 数组 bbox UV → RGBA32F (r=u, g=v)
         const n = this.seedUV.length / 2;
@@ -617,12 +620,9 @@ export class MeshParticleFlow {
     setTime(t: number) {
         const {i, j, blend} = this.frames.locateTime(t);
         this.blend = blend;
-        if (i !== this.curI || j !== this.curJ) {
-            this.curI = i;
-            this.curJ = j;
-            this.uploadData(this.dataTex0, this.frames.packed(i));
-            this.uploadData(this.dataTex1, this.frames.packed(j));
-        }
+        this.textures.update(i, j);
+        this.curI = i;
+        this.curJ = j;
     }
 
     private loc(p: WebGLProgram, n: string) {
@@ -650,8 +650,8 @@ export class MeshParticleFlow {
     /** 绑定速度采样所需公共纹理/统一变量 */
     private bindField(p: WebGLProgram) {
         this.bindTex(p, "u_lookup", this.lookupTex, 2);
-        this.bindTex(p, "u_data0", this.dataTex0, 3);
-        this.bindTex(p, "u_data1", this.dataTex1, 4);
+        this.bindTex(p, "u_data0", this.textures.first, 3);
+        this.bindTex(p, "u_data1", this.textures.second, 4);
         this.bindTex(p, "u_triVerts", this.triVertsTex, 5);
         this.uf(p, "u_blend", this.blend);
         this.uf(p, "u_lookupW", this.lookupW);

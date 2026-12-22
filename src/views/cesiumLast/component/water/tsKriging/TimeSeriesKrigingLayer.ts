@@ -124,6 +124,8 @@ export class TimeSeriesKrigingLayer {
   private primitive?: Cesium.GroundPrimitive
   private worker?: Worker
   private sequence = 0
+  private pair?: { a: number; b: number; ratio: number; update?: () => void }
+  private inFlight = new Map<string, Promise<Frame>>()
   private frames = new Map<string, Promise<Frame>>()
   private pending = new Map<number, { resolve: (frame: Frame) => void, reject: (error: Error) => void }>()
   private id = 0
@@ -156,6 +158,8 @@ export class TimeSeriesKrigingLayer {
       this.frames.set(key, cached)
       return cached
     }
+    const running = this.inFlight.get(key)
+    if (running) return running
     if (!this.worker) {
       this.worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' })
       this.worker.onmessage = ({ data }) => {
@@ -167,37 +171,54 @@ export class TimeSeriesKrigingLayer {
           job.resolve(encode(data.values, this.grid))
         } catch (error) { job.reject(error as Error) }
       }
-      this.worker.onerror = e => this.clearJobs(new Error(e.message || '插值线程启动失败'))
+      const worker = this.worker
+      worker.onerror = e => {
+        if (this.worker === worker) this.clearJobs(new Error(e.message || '插值线程启动失败'))
+      }
     }
     const id = ++this.id
     const result = new Promise<Frame>((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
       this.worker!.postMessage({ id, grid: this.grid, values })
     })
-    this.frames.set(key, result)
-    if (this.frames.size > 6) this.frames.delete(this.frames.keys().next().value!)
-    result.catch(() => { if (this.frames.get(key) === result) this.frames.delete(key) })
+    this.inFlight.set(key, result)
+    result.then(() => {
+      if (this.inFlight.get(key) !== result) return
+      this.inFlight.delete(key)
+      this.frames.set(key, result)
+      if (this.frames.size > 6) this.frames.delete(this.frames.keys().next().value!)
+    }, () => {
+      this.pending.delete(id)
+      if (this.inFlight.get(key) === result) this.inFlight.delete(key)
+    })
     return result
   }
 
   async setTime(timestamp: number) {
     this.time = timestamp
     if (!this.options) return
-    const request = ++this.sequence
     const { simulate } = this.options
     const { times } = this.dataset
     const end = times.findIndex(t => t >= timestamp)
     const b = end < 0 ? times.length - 1 : end
     const a = times[b] > timestamp && b > 0 ? b - 1 : b
     const ratio = a === b ? 0 : (timestamp - times[a]) / (times[b] - times[a])
+    if (this.pair?.a === a && this.pair.b === b) {
+      this.pair.ratio = ratio
+      this.pair.update?.()
+      return
+    }
+    const request = ++this.sequence
+    const pair: NonNullable<typeof this.pair> = { a, b, ratio }
+    this.pair = pair
     try {
       const left = dataGetter(this.dataset, a, simulate)
-      const right = dataGetter(this.dataset, b, simulate)
+      const right = a === b ? left : dataGetter(this.dataset, b, simulate)
       const [first, last] = await Promise.all([this.frame(left), this.frame(right)])
       if (request !== this.sequence) return
       const material = this.material!
       Object.assign(material.uniforms, {
-        frameA: first.image, frameB: last.image, rangeA: first.range, rangeB: last.range, fraction: ratio
+        frameA: first.image, frameB: last.image, rangeA: first.range, rangeB: last.range
       })
       if (!this.primitive) {
         const { west, south, east, north } = this.grid
@@ -209,10 +230,16 @@ export class TimeSeriesKrigingLayer {
           classificationType: Cesium.ClassificationType.TERRAIN, allowPicking: false
         }))
       }
-      this.onValues(left.map((v, i) => v + (right[i] - v) * ratio))
-      this.viewer.scene.requestRender()
+      pair.update = () => {
+        material.uniforms.fraction = pair.ratio
+        this.onValues(left.map((v, i) => v + (right[i] - v) * pair.ratio))
+        this.viewer.scene.requestRender()
+      }
+      pair.update()
     } catch (error) {
-      if (request === this.sequence) this.onError(String(error))
+      if (request !== this.sequence) return
+      this.pair = undefined
+      this.onError(String(error))
     }
   }
 
@@ -221,6 +248,8 @@ export class TimeSeriesKrigingLayer {
     this.worker = undefined
     for (const job of this.pending.values()) job.reject(error)
     this.pending.clear()
+    this.pair = undefined
+    this.inFlight.clear()
     this.frames.clear()
   }
 

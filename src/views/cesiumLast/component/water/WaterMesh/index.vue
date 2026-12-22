@@ -179,7 +179,7 @@ function ensureParticle() {
         flow.setTime(curTime);
         flow.start();
         particleFlow = flow;
-        (window as unknown as { __meshParticle?: MeshParticleFlow }).__meshParticle = flow;
+        debug.__meshParticle = flow;
         meshLayer.setParticleView(flow.viewRect);
         meshLayer.setParticleTexture(flow.texture);
         warn.value = "";
@@ -191,6 +191,7 @@ function ensureParticle() {
 
 function destroyParticle() {
     if (!particleFlow) return;
+    if (debug.__meshParticle === particleFlow) delete debug.__meshParticle;
     particleFlow.destroy();
     particleFlow = null;
     meshLayer?.setParticleTexture(undefined);
@@ -287,7 +288,7 @@ function initGui() {
         onGridChange();
     });
 
-    const actions = {定位: () => meshLayer?.flyTo()};
+    const actions = {定位: locate};
     gui.add(actions, "定位").name("🎯 定位");
 
     particleFolder = gui.addFolder("粒子流 (GPU)");
@@ -327,6 +328,20 @@ function initGui() {
     infoFolder.close();
 }
 
+let disposed = false;
+const locate = () => meshLayer?.flyTo();
+const debug = window as Window & {
+    __meshLayer?: MeshLayer;
+    __meshViewer?: Cesium.Viewer;
+    __meshCesium?: typeof Cesium;
+    __meshParticle?: MeshParticleFlow;
+    __meshSetTime?: (sec: number) => void;
+};
+function debugSetTime(sec: number) {
+    updateTime(sec);
+    prolusionStore.setYbTime({curTime: Math.round(sec * 1000)});
+}
+
 let prevRootFontSize = "";
 let prevDepthTestAgainstTerrain: boolean | null = null;
 
@@ -340,18 +355,23 @@ onMounted(async () => {
     try {
         // 地形(郴州): 失败不阻塞
         try {
-            viewer.terrainProvider = await Cesium.CesiumTerrainProvider.fromUrl(
+            const terrain = await Cesium.CesiumTerrainProvider.fromUrl(
                 import.meta.env.VITE_APP_GISDATA + "/cz/dem/chenzhouDem"
             );
+            if (disposed) return;
+            viewer.terrainProvider = terrain;
         } catch (e) {
             console.warn("[WaterMesh] 地形加载失败(继续使用默认椭球)", e);
             warn.value = "地形加载失败（不影响水动力网格显示）";
         }
+        if (disposed) return;
         // 让地形写入深度缓冲, 避免水面边界裙边透出地形
         prevDepthTestAgainstTerrain = viewer.scene.globe.depthTestAgainstTerrain;
         viewer.scene.globe.depthTestAgainstTerrain = true;
 
-        meshData = await loadMeshData();
+        const data = await loadMeshData();
+        if (disposed) return;
+        meshData = data;
         meshMetaRef.value = meshData.meta;
         frameStore = new FrameStore(meshData.meta, meshData.framesBuf);
 
@@ -364,15 +384,12 @@ onMounted(async () => {
         meshLayer.setOpacity(opacity.value);
         meshLayer.setShowGrid(showGrid.value);
         viewer.scene.primitives.add(meshLayer);
-        meshLayer.flyTo();
-        // 调试句柄(与 twoWater 的 __tsLayer/__pLayer 一致)
-        (window as unknown as { __meshLayer?: MeshLayer; __meshViewer?: Cesium.Viewer }).__meshLayer = meshLayer;
-        (window as unknown as { __meshViewer?: Cesium.Viewer }).__meshViewer = viewer;
-        (window as unknown as { __meshCesium?: typeof Cesium }).__meshCesium = Cesium;
-        (window as unknown as { __meshSetTime?: (sec: number) => void }).__meshSetTime = (sec: number) => {
-            updateTime(sec);
-            prolusionStore.setYbTime({curTime: Math.round(sec * 1000)});
-        };
+        mapStore.setCurLocate(locate);
+        locate();
+        debug.__meshLayer = meshLayer;
+        debug.__meshViewer = viewer;
+        debug.__meshCesium = Cesium;
+        debug.__meshSetTime = debugSetTime;
 
         stats.frames = meshData.meta.frames.length;
         stats.hint = `${meshData.meta.vertexCount} 顶点 / ${meshData.meta.triangleCount} 三角形`;
@@ -382,6 +399,7 @@ onMounted(async () => {
         const playSec = defaultPlaySec.value;
         updateTime(playSec);
         await nextTick();
+        if (disposed) return;
         prolusionStore.setYbTime({curTime: Math.round(playSec * 1000)});
     } catch (e) {
         console.error("[WaterMesh] 初始化失败", e);
@@ -390,6 +408,14 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+    disposed = true;
+    if (mapStore.curLocate === locate) mapStore.setCurLocate(null);
+    if (debug.__meshSetTime === debugSetTime) {
+        delete debug.__meshSetTime;
+        if (debug.__meshLayer === meshLayer) delete debug.__meshLayer;
+        if (debug.__meshViewer === viewer) delete debug.__meshViewer;
+        if (debug.__meshCesium === Cesium) delete debug.__meshCesium;
+    }
     gui?.destroy();
     gui = null;
     destroyParticle();

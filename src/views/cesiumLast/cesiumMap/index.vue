@@ -70,12 +70,14 @@ onMounted(async () => {
   const rawViewer = await initMap("cesiumContainer") as Viewer
   mapStore.setCesiumViewer(rawViewer);
   mapStore.setIsActiveMap(true)
-  mapResetCamera()
+  mapStore.setCurLocate(null)
+  defaultCamera()
 })
 
 onUnmounted(() => {
   window.clearInterval(timer)
   const viewer = mapStore.getCesiumViewer();
+  mapStore.setCurLocate(null)
   if (!viewer) return
   // viewer.scene?.camera.moveStart.removeEventListener(coordinateChange);
   handler.destroy()
@@ -127,7 +129,14 @@ const initMap = (domId) => new Promise((resolve) => {
   resolve(rawViewer)
 })
 
+// 右下角"全图"：跳转到当前页面注册的视角（页面返回 false 表示暂无视角），未注册时回到默认视角
 const mapResetCamera = () => {
+  const locate = mapStore.curLocate
+  if (locate && locate() !== false) return
+  defaultCamera()
+}
+
+const defaultCamera = () => {
   const viewer = mapStore.getCesiumViewer();
   viewer.camera.setView({
     destination: Cesium.Cartesian3.fromDegrees(114.347137, 30.541429, 2 * 1e4),
