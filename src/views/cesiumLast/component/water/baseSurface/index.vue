@@ -38,7 +38,7 @@ function updateLayer() {
 }
 
 onMounted(async () => {
-  gui = new GUI({title: '下垫面'})
+  gui = new GUI({title: '下垫面(MVT)'})
   gui.add(settings, 'show').name('显示图层').onChange(updateLayer)
   gui.add(settings, 'opacity', 0, 100, 1).name('不透明度 (%)').onChange(updateLayer)
   panel.value = gui.$children

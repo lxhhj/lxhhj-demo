@@ -239,7 +239,7 @@ export const constantRoutes = [
                         path: 'baseSurface',
                         component: () => import('@/views/cesiumLast/component/water/baseSurface/index.vue'),
                         name: 'cesium@-Water-baseSurface',
-                        meta: {title: '下垫面', icon: '', affix: true},
+                        meta: {title: '下垫面(MVT)', icon: '', affix: true},
                     },
                 ]
             },
@@ -254,7 +254,7 @@ export const constantRoutes = [
                         path: 'tilesetOnlyEntity',
                         component: () => import('@/views/cesiumLast/component/monomer/tilesetOnlyEntity/index.vue'),
                         name: 'cesium@-Monomer-TilesetOnlyEntity',
-                        meta: {title: '模型单体化(entity)', icon: '', affix: true},
+                        meta: {title: '模型单体化（方案对比）', icon: '', affix: true},
                     },
                     {
                         path: 'floorsStacking',

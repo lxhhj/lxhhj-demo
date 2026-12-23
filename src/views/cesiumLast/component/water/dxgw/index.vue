@@ -1,147 +1,156 @@
 <template>
-  <div class="dxgw2-wrap">
-    <yb-panl class="dxgw2-panl" v-if="selTimeRang" :selTimeRang="selTimeRang" :defaultStartTime="selTimeRang.start"
-             @timeChange="timeChange">
-      <template #tip="{time}">
-        <span>{{ Math.floor(time / (60 ** 2 * 1e3)) }}时</span>
-        <span>{{ Math.floor(time % (60 ** 2 * 1e3) / (60 * 1e3)) }}分</span>
-      </template>
-      <template #val="{time}">
-        <span>{{ Math.floor(time / (60 ** 2 * 1e3)) }}时</span>
-      </template>
-    </yb-panl>
+  <div>
     <Tdt_img_d/>
+    <Teleport to="body">
+      <div v-show="label" ref="popup" class="network-popup" role="tooltip">{{ label }}</div>
+    </Teleport>
   </div>
 </template>
 
-<script lang="ts" setup>
-import {onMounted, onUnmounted, reactive, toRefs} from "vue";
-import {usemapStore} from "@/store/modules/cesiumLastMap";
-import * as Cesium from "cesium";
-import pipelineJson from "./pipeline.json"
-import DataMeta from "./data.ts"
-import GUI from "lil-gui";
-import axios from "axios";
-// Component
-import Tdt_img_d from "@/views/cesiumLast/component/effect/controlPanel/layerManagement/basicMap/tdt_img_d.vue"
-import YbPanl from "./ybPanl.vue"
+<script setup lang="ts">
+import {onBeforeUnmount, onMounted, ref} from 'vue'
+import * as C from 'cesium'
+import GUI from 'lil-gui'
+import {usemapStore} from '@/store/modules/cesiumLastMap'
+import Tdt_img_d from '@/views/cesiumLast/component/effect/controlPanel/layerManagement/basicMap/tdt_img_d.vue'
+import {createNetwork} from './network'
 
-const model = reactive({
-  selTimeRang: null,
-  times: [],//所有数据时间点
-})
-const {isFlat, curId, selTimeRang, times} = toRefs(model)
-onMounted(() => {
-  handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
-  handler.setInputAction(onMouseClick, Cesium.ScreenSpaceEventType.LEFT_CLICK);
-  initGui()
-  viewer.scene.primitives.add(primitiveCollection);
-  viewer.camera.setView({
-    destination: Cesium.Cartesian3.fromDegrees(109.230515, 23.686560, 18351.54),
-    orientation: {
-      heading: Cesium.Math.toRadians(6),
-      pitch: Cesium.Math.toRadians(-75),
-      roll: Cesium.Math.toRadians(0)
-    }
-  });
-  getlist()
-})
-
-onUnmounted(() => {
-  viewer.scene.primitives.remove(primitiveCollection);
-  gui.destroy()
-})
-
-const timeChange = (timestamp) => {
-  if (!pipelinePrimitive?.show) return
-  const pipelineData = modelDataPool.pipeline.get(timestamp) || []
-  pipelineData.forEach((num, index) => {
-    const attr = pipelinePrimitive.getGeometryInstanceAttributes(index);
-    if (!attr) return
-    attr.color = Cesium.ColorGeometryInstanceAttribute.toValue(Cesium.Color.fromRandom({alpha: 1.0}))
-  })
-}
-
-const getlist = () => {
-  model.times = DataMeta.times.map(num => num * 1e3)
-  const start = DataMeta.times[0];
-  const end = model.times[model.times.length - 1]
-  model.selTimeRang = {start, end}
-
-  model.times.forEach(async time => {
-    const {data} = await axios.get(import.meta.env.VITE_APP_MODELDATA + `/waterSupplyMode/pipeline/pipeline-flow-${time}.json`)
-    modelDataPool.pipeline.set(time, data)
-  })
-}
-
-// 地图逻辑
 const mapStore = usemapStore()
-const viewer = mapStore.getCesiumViewer();
-let handler, pipelinePrimitive, timer
-const primitiveCollection = new Cesium.PrimitiveCollection()
-const modelDataPool = {
-  pipeline: new Map()
+const viewer = mapStore.getCesiumViewer() as C.Viewer
+const {nodes, lines, extent, highlight} = createNetwork()
+const popup = ref<HTMLElement>()
+const label = ref('')
+const settings = {nodes: true, lines: true, hover: true}
+let gui: GUI
+let handler: C.ScreenSpaceEventHandler
+let disposed = false
+let selected: C.Entity | undefined
+let removeRender: (() => void) | undefined
+let timer: number | undefined
+const cursor = new C.Cartesian2()
+
+function locate() {
+  clearHover()
+  viewer.camera.setView({destination: extent})
 }
 
-const addPipeline = () => {
-  console.time("pipeline")
-  const instances = []
-  pipelineJson.features.forEach((feature, i) => {
-    const geometry = new Cesium.PolylineGeometry({
-      positions: Cesium.Cartesian3.fromDegreesArrayHeights(feature.geometry.coordinates.map(([lon, lat]) => [lon, lat, 0]).flat()),
-      width: 3
-    })
-    const instance = new Cesium.GeometryInstance({
-      id: i,
-      geometry,
-      attributes: {
-        color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.RED.withAlpha(0.8))
-      }
-    })
-    instances.push(instance)
-  })
-  pipelinePrimitive = primitiveCollection.add(new Cesium.Primitive({
-    geometryInstances: instances,
-    appearance: new Cesium.PolylineColorAppearance({
-      translucent: true
-    })
-  }))
-  console.timeEnd("pipeline")
+function detailView() {
+  clearHover()
+  // 以本地数据的第一座井为中心，近景便于区分井和管段。
+  const position = nodes.entities.values[0].position!.getValue(viewer.clock.currentTime)!
+  const center = C.Cartographic.fromCartesian(position)
+  viewer.camera.setView({destination: C.Cartesian3.fromRadians(center.longitude, center.latitude, 2200)})
 }
 
-const reset = (type) => {
-  if (type) {
-    switch (type) {
-      case "pipeline":
-        primitiveCollection.remove(pipelinePrimitive)
-        pipelinePrimitive = null
-        break
-    }
-  } else {
-    primitiveCollection.removeAll()
-    pipelinePrimitive = null
-    clearInterval(timer)
+function positionPopup() {
+  if (!selected || !popup.value) return
+  const anchor = selected.position?.getValue(viewer.clock.currentTime)
+  const point = anchor && C.SceneTransforms.worldToWindowCoordinates(viewer.scene, anchor)
+  const rect = viewer.canvas.getBoundingClientRect()
+  if (!point || point.x < 0 || point.y < 0 || point.x > rect.width || point.y > rect.height) {
+    clearHover()
+    return
   }
+  popup.value.style.left = `${rect.left + point.x}px`
+  popup.value.style.top = `${rect.top + point.y - 32}px`
 }
 
-const onMouseClick = (movement) => {
-  const pickedObject = viewer.scene.pick(movement.position);
-  console.log(pickedObject, 123)
+function select(entity?: C.Entity) {
+  const current = highlight(entity)
+  if (current === selected) return
+  selected = current
+  label.value = current ? `${current.billboard ? '检查井' : '管道'}：${current.name}` : ''
+  if (current) {
+    removeRender ??= viewer.scene.postRender.addEventListener(positionPopup)
+    positionPopup()
+  } else {
+    removeRender?.()
+    removeRender = undefined
+  }
+  if (!viewer.isDestroyed()) viewer.scene.requestRender()
 }
 
-// lil-gui逻辑
-let gui, pipelineFolder
-const formData = {
-  reset,
-  pipeline: {
-    show: false,
-    type: "flow",
-  },
+function clearHover() {
+  window.clearTimeout(timer)
+  timer = undefined
+  select()
 }
-const initGui = () => {
-  gui = new GUI({title: "controls"});
-  pipelineFolder = gui.addFolder("管道")
-  pipelineFolder.add(formData.pipeline, "show").onChange(bool => bool ? addPipeline() : reset("pipeline"))
-  gui.add(formData, "reset")
+
+function move({endPosition}: C.ScreenSpaceEventHandler.MotionEvent) {
+  if (!settings.hover || (!nodes.show && !lines.show)) return
+  // 只拾取最后一次移动的位置，离开画布或切换图层时取消待执行任务。
+  C.Cartesian2.clone(endPosition, cursor)
+  if (timer !== undefined) return
+  timer = window.setTimeout(() => {
+    timer = undefined
+    const entity = viewer.scene.pick(cursor)?.id
+    const source = entity?.entityCollection?.owner
+    select((source === nodes || source === lines) && source.show ? entity : undefined)
+  }, 50)
 }
+
+function updateLayers() {
+  clearHover()
+  nodes.show = settings.nodes
+  lines.show = settings.lines
+  viewer.scene.requestRender()
+}
+
+onMounted(async () => {
+  gui = new GUI({title: '地下管网'})
+  gui.add(settings, 'nodes').name('检查井').onChange(updateLayers)
+  gui.add(settings, 'lines').name('管道').onChange(updateLayers)
+  gui.add(settings, 'hover').name('悬停高亮').onChange(clearHover)
+  gui.add({detailView}, 'detailView').name('局部查看')
+  gui.add({locate}, 'locate').name('管网全图')
+  handler = new C.ScreenSpaceEventHandler(viewer.canvas)
+  handler.setInputAction(move, C.ScreenSpaceEventType.MOUSE_MOVE)
+  viewer.canvas.addEventListener('mouseleave', clearHover)
+  mapStore.setCurLocate(locate)
+  detailView()
+  await Promise.all([viewer.dataSources.add(lines), viewer.dataSources.add(nodes)])
+  if (disposed && !viewer.isDestroyed()) removeLayers()
+})
+
+function removeLayers() {
+  viewer.dataSources.remove(nodes, true)
+  viewer.dataSources.remove(lines, true)
+}
+
+onBeforeUnmount(() => {
+  disposed = true
+  clearHover()
+  handler?.destroy()
+  gui?.destroy()
+  if (mapStore.curLocate === locate) mapStore.setCurLocate(null)
+  if (!viewer.isDestroyed()) {
+    viewer.canvas.removeEventListener('mouseleave', clearHover)
+    removeLayers()
+  }
+})
 </script>
+
+<style scoped>
+.network-popup {
+  position: fixed;
+  transform: translate(-50%, -100%);
+  padding: 7px 15px;
+  color: white;
+  font-size: 14px;
+  white-space: nowrap;
+  background: rgba(5, 9, 9, 0.6);
+  border-radius: 4px;
+  pointer-events: none;
+  user-select: none;
+  z-index: 1;
+}
+.network-popup::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  border: 12px solid transparent;
+  border-top: 10px solid rgba(0, 0, 0, 0.7);
+}
+</style>
